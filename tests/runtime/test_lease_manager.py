@@ -668,7 +668,8 @@ async def test_async_provider_path(
 
     await m.aclose()
     await m.aclose()
-    assert provider.releases == 1
+    # One best-effort release of the lost lease (a no-op), one by aclose.
+    assert provider.releases == 2
     assert registry.holder(_slot(fresh)) is None
 
 
@@ -768,3 +769,302 @@ def test_real_heartbeat_keeps_lease_alive_and_stops_cleanly(
         m.close()
     assert set(_heartbeat_threads()) == before
     assert registry.holder(_slot(lease)) is None
+
+
+# -- S5.12 -----------------------------------------------------------------------
+
+
+def test_provider_deadline_clamped_to_manager_clock(config: SnowflakeConfig) -> None:
+    """expires_at from another clock domain is never trusted past before + ttl."""
+    backend = FakeClock(monotonic=1e7)  # provider clock, far ahead
+    mine = FakeClock()
+    reg = MemoryRegistry(backend)
+    m = _manager(reg.provider(target="worker", ttl_s=TTL), config, mine)
+    m.ensure()
+    mine.advance((TTL - TTL / 5) * 1000 + 1)
+    assert m.peek() is None
+    m.close()
+
+
+def test_provider_deadline_earlier_than_ttl_is_kept(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    class Short:
+        def __init__(self) -> None:
+            self.inner = registry.provider(ttl_s=TTL)
+
+        def acquire(self, c: SnowflakeConfig) -> Lease:
+            lease = self.inner.acquire(c)
+            assert lease.expires_at is not None
+            return Lease(
+                lease.node_id,
+                lease.worker_id,
+                expires_at=lease.expires_at - 10,
+                ttl_s=TTL,
+                token=lease.token,
+            )
+
+        def renew(self, lease: Lease, ts: int) -> Lease:
+            return self.inner.renew(lease, ts)
+
+        def release(self, lease: Lease, ts: int) -> None:
+            self.inner.release(lease, ts)
+
+    m = _manager(Short(), config, fake_clock)
+    m.ensure()
+    fake_clock.advance((TTL - 10 - TTL / 5) * 1000 + 1)
+    assert m.peek() is None
+    m.close()
+
+
+def test_wall_clock_jump_fences(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    """Host suspend: wall time runs on, CLOCK_MONOTONIC does not."""
+    m = _manager(registry.provider(ttl_s=TTL), config, fake_clock)
+    lease = m.ensure()
+    fake_clock.set_ms(fake_clock.now_ms() + int((TTL - TTL / 5) * 1000) - 1)
+    assert m.peek() is lease
+    fake_clock.set_ms(fake_clock.now_ms() + 1)
+    assert m.peek() is None
+    # A renew re-anchors both clocks.
+    assert m.ensure() is not None
+    assert m.peek() is not None
+    m.close()
+
+
+def test_backwards_wall_jump_does_not_break_fencing(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    m = _manager(registry.provider(ttl_s=TTL), config, fake_clock)
+    lease = m.ensure()
+    fake_clock.set_ms(fake_clock.now_ms() - 3_600_000)
+    assert m.peek() is lease
+    fake_clock.advance((TTL - TTL / 5) * 1000)  # the monotonic fence still holds
+    assert m.peek() is None
+    m.close()
+
+
+class _WallBackend:
+    """Redis-like backend: expiry runs on the backend's own wall time."""
+
+    def __init__(self) -> None:
+        self.owner: str | None = None
+        self.exp = 0.0
+        self.last: int | None = None
+        self.now = 0.0
+
+
+class _WallProvider:
+    def __init__(self, be: _WallBackend, clock: FakeClock, name: str) -> None:
+        self.be, self.clock, self.name = be, clock, name
+
+    def acquire(self, config: SnowflakeConfig) -> Lease:
+        be = self.be
+        before = self.clock.monotonic()
+        if be.owner is not None and be.now < be.exp:
+            raise NoWorkerIdAvailableError("held")
+        be.owner, be.exp = self.name, be.now + TTL
+        return Lease(
+            0, 1, expires_at=before + TTL, ttl_s=TTL, last_timestamp_ms=be.last
+        )
+
+    def renew(self, lease: Lease, ts: int) -> Lease:
+        before = self.clock.monotonic()
+        if self.be.owner != self.name:
+            raise LeaseLostError("lost")
+        self.be.exp = self.be.now + TTL
+        self.be.last = ts
+        return Lease(0, 1, expires_at=before + TTL, ttl_s=TTL, last_timestamp_ms=ts)
+
+    def release(self, lease: Lease, ts: int) -> None:
+        pass
+
+
+def test_host_suspend_does_not_duplicate_ids(config: SnowflakeConfig) -> None:
+    from snowflakekit import SnowflakeGenerator
+
+    be = _WallBackend()
+    ca, cb = FakeClock(), FakeClock()
+    a = SnowflakeGenerator(config, worker_ids=_WallProvider(be, ca, "A"), clock=ca)
+    a._holder._heartbeat = False  # type: ignore[attr-defined]
+    ids_a = {a.next_id()}
+    # A's host sleeps for 120 s: wall time and the backend move, monotonic not.
+    ca.set_ms(ca.now_ms() + 120_000)
+    be.now += 120
+    cb.set_ms(ca.now_ms())
+    b = SnowflakeGenerator(config, worker_ids=_WallProvider(be, cb, "B"), clock=cb)
+    b._holder._heartbeat = False  # type: ignore[attr-defined]
+    ids_b = set(b.next_ids(50))
+    assert a._holder.peek() is None
+    with pytest.raises(NoWorkerIdAvailableError):
+        ids_a |= set(a.next_ids(50))
+    assert not ids_a & ids_b
+    b.close()
+
+
+def test_lost_lease_is_released_best_effort(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    provider = CountingProvider(registry.provider(ttl_s=TTL), fake_clock)
+    m = _manager(provider, config, fake_clock)
+    lease = m.ensure()
+    m.note_issued(4_000)
+    provider.renew_error = LeaseLostError("gone")
+    fake_clock.advance(TTL / 3 * 1000)
+    m.tick()
+    assert provider.releases == [4_000]
+    assert registry.holder(_slot(lease)) is None
+    provider.renew_error = None
+    m.close()
+
+
+def test_lost_lease_release_errors_are_swallowed(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    class BadRelease(CountingProvider):
+        def release(self, lease: Lease, last_timestamp_ms: int) -> None:
+            super().release(lease, last_timestamp_ms)
+            raise ProviderError("backend down")
+
+    provider = BadRelease(registry.provider(ttl_s=TTL), fake_clock)
+    m = _manager(provider, config, fake_clock)
+    m.ensure()
+    provider.renew_error = LeaseLostError("gone")
+    fake_clock.advance(25_000)
+    fresh = m.ensure()  # lost -> release raises (swallowed) -> acquire
+    assert m.generation == 2
+    assert provider.acquires == 2
+    provider.renew_error = None
+    with pytest.raises(ProviderError):
+        m.close()
+    assert registry.holder(_slot(fresh)) is None
+
+
+def test_lost_lease_in_ensure_released_before_reacquire(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    events: list[str] = []
+
+    class Ordered(CountingProvider):
+        def acquire(self, config: SnowflakeConfig) -> Lease:
+            events.append("acquire")
+            return super().acquire(config)
+
+        def release(self, lease: Lease, last_timestamp_ms: int) -> None:
+            events.append("release")
+            super().release(lease, last_timestamp_ms)
+
+    provider = Ordered(registry.provider(ttl_s=TTL), fake_clock)
+    m = _manager(provider, config, fake_clock)
+    m.ensure()
+    provider.renew_error = LeaseLostError("gone")
+    fake_clock.advance(25_000)
+    m.ensure()
+    assert events == ["acquire", "release", "acquire"]
+    provider.renew_error = None
+    m.close()
+
+
+def test_async_heartbeat_restarts_in_a_new_event_loop(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    provider = AsyncMemoryProvider(registry.provider(ttl_s=TTL))
+    m = LeaseManager(provider, config, fake_clock)
+
+    async def run() -> tuple[bool, bool]:
+        await m.aensure()
+        task = m._task
+        assert task is not None
+        return task.get_loop() is asyncio.get_running_loop(), task.done()
+
+    assert asyncio.run(run()) == (True, False)
+    first = m._task
+    assert first is not None and first.done()  # asyncio.run cancelled it
+    assert asyncio.run(run()) == (True, False)
+    assert m._task is not first
+
+    async def renew_in_loop() -> None:
+        await m.aensure()
+        fake_clock.advance(TTL / 3 * 1000)
+        await m.atick()  # uses a lock bound to this loop
+
+    asyncio.run(renew_in_loop())
+    assert provider.renews == 1
+    m.close()
+
+
+class _LoopBound:
+    """Async provider whose release only works on the loop that acquired."""
+
+    def __init__(self, inner: MemoryProvider) -> None:
+        self.inner = inner
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.released_on: asyncio.AbstractEventLoop | None = None
+
+    async def acquire(self, config: SnowflakeConfig) -> Lease:
+        self.loop = asyncio.get_running_loop()
+        return self.inner.acquire(config)
+
+    async def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:
+        return self.inner.renew(lease, last_timestamp_ms)
+
+    async def release(self, lease: Lease, last_timestamp_ms: int) -> None:
+        if asyncio.get_running_loop() is not self.loop:
+            raise RuntimeError("pool is attached to a different loop")
+        self.released_on = self.loop
+        self.inner.release(lease, last_timestamp_ms)
+
+
+def test_sync_close_async_provider_warns_when_release_fails(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    provider = _LoopBound(registry.provider(ttl_s=TTL))
+    m = _manager(provider, config, fake_clock)
+    asyncio.run(m.aensure())
+    with pytest.warns(RuntimeWarning, match="aclose"):
+        m.close()
+
+
+def test_sync_close_async_provider_uses_running_loop_in_other_thread(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    provider = _LoopBound(registry.provider(ttl_s=TTL))
+    m = _manager(provider, config, fake_clock)
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        lease = asyncio.run_coroutine_threadsafe(m.aensure(), loop).result(5)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            m.close()
+        assert provider.released_on is loop
+        assert registry.holder(_slot(lease)) is None
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.close()
+
+
+def test_close_join_timeout_warns_and_still_releases(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lease_mod, "_CLOSE_TIMEOUT_MIN_S", 0.05)
+    ttl = 0.06  # heartbeat wakes every 20 ms of real time
+    provider = CountingProvider(registry.provider(ttl_s=ttl), fake_clock)
+    m = LeaseManager(provider, config, fake_clock)
+    lease = m.ensure()
+    provider.renew_gate = threading.Event()
+    fake_clock.advance(ttl / 3 * 1000 + 1)
+    assert provider.renew_started.wait(5)  # heartbeat stuck inside renew
+    try:
+        with pytest.warns(RuntimeWarning, match="heartbeat"):
+            m.close()
+        assert provider.releases == [0]
+        assert registry.holder(_slot(lease)) is None
+    finally:
+        provider.renew_gate.set()

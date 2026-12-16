@@ -118,3 +118,40 @@ def test_round_trip_floors_to_unit(offset: int, unit: int) -> None:
     cfg = SnowflakeConfig(epoch_ms=5000, time_unit_ms=unit)
     got = parse(compose(cfg, timestamp_ms=5000 + offset), config=cfg)
     assert got.timestamp_ms == 5000 + offset // unit * unit
+
+
+def test_parse_preset_with_default_epoch() -> None:
+    info = parse(2715604631366879010, preset="instagram")
+    assert (info.timestamp_ms, info.node_id, info.sequence) == (1637945320527, 465, 802)
+
+
+@pytest.mark.filterwarnings("ignore:layout is expired")
+def test_parse_preset_epoch_ms_kwarg() -> None:
+    cfg = SnowflakeConfig.bits32(epoch_ms=1_700_000_000_000)
+    value = cfg.compose(timestamp_ms=1_700_000_005_000, worker_id=2, sequence=9)
+    info = parse(value, preset="bits32", epoch_ms=1_700_000_000_000)
+    assert (info.timestamp_ms, info.worker_id, info.sequence) == (
+        1_700_000_005_000,
+        2,
+        9,
+    )
+    other = parse(value, preset="twitter", epoch_ms=0)
+    assert other.config.epoch_ms == 0
+
+
+def test_parse_preset_without_needed_epoch_is_config_error() -> None:
+    with pytest.raises(ConfigError, match="epoch_ms=") as exc:
+        parse(5, preset="bits32")
+    assert exc.value.field == "epoch_ms"
+
+
+def test_parse_epoch_ms_with_config_is_type_error() -> None:
+    with pytest.raises(TypeError, match="epoch_ms="):
+        parse(5, config=CFG, epoch_ms=0)
+
+
+@pytest.mark.parametrize("bad", [1_000_000.0, 1_000_000.5, True, "1000000"])
+def test_compose_rejects_non_int_timestamp(bad: object) -> None:
+    with pytest.raises(ConfigError, match="timestamp_ms must be an int") as exc:
+        compose(CFG, timestamp_ms=bad)  # type: ignore[arg-type]
+    assert exc.value.field == "timestamp_ms"

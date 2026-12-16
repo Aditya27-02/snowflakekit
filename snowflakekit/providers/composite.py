@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from ..errors import LeaseLostError
 from .base import (
     CallableProvider,
     Lease,
@@ -53,6 +55,11 @@ class CompositeProvider:
     The node is acquired first, then the worker; if the worker acquire fails,
     the node lease is released. The combined lease expires with the earlier of
     the two. Only synchronous providers are supported.
+
+    If either part is lost on renewal, the other part is released before
+    ``LeaseLostError`` propagates, so a lost node lease does not strand a
+    worker slot. ``lease_fenced`` forwards the parts' own hooks (for example
+    ZooKeeper's suspended state).
 
     Args:
         node: Provider of the node ID.
@@ -112,13 +119,36 @@ class CompositeProvider:
     def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:
         """Renew both leases.
 
+        If one part is lost, the other is released (best effort, errors
+        ignored) before the error propagates. Other errors keep both parts.
+
         Raises:
             LeaseLostError: Either part was lost.
         """
         token = _token(lease)
-        node = self.node.renew(token.node, last_timestamp_ms)
-        worker = self.worker.renew(token.worker, last_timestamp_ms)
+        try:
+            node = self.node.renew(token.node, last_timestamp_ms)
+        except LeaseLostError:
+            _release_quietly(self.worker, token.worker, last_timestamp_ms)
+            raise
+        try:
+            worker = self.worker.renew(token.worker, last_timestamp_ms)
+        except LeaseLostError:
+            _release_quietly(self.node, node, last_timestamp_ms)
+            raise
         return self._combine(node, worker)
+
+    def lease_fenced(self, lease: Lease) -> bool:
+        """Return True if either part's provider fences its half; no I/O.
+
+        Parts without a ``lease_fenced`` hook never fence.
+        """
+        token = _token(lease)
+        for provider, part in ((self.node, token.node), (self.worker, token.worker)):
+            hook = getattr(provider, "lease_fenced", None)
+            if callable(hook) and hook(part):
+                return True
+        return False
 
     def release(self, lease: Lease, last_timestamp_ms: int) -> None:
         """Release both leases, even if the first release raises.
@@ -135,6 +165,14 @@ class CompositeProvider:
                     first = exc
         if first is not None:
             raise first
+
+
+def _release_quietly(
+    provider: WorkerIdProvider, lease: Lease, last_timestamp_ms: int
+) -> None:
+    """Release ``lease`` and ignore errors (the composite is lost anyway)."""
+    with contextlib.suppress(Exception):
+        provider.release(lease, last_timestamp_ms)
 
 
 def _token(lease: Lease) -> _CompositeToken:

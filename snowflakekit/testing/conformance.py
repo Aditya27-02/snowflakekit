@@ -71,6 +71,7 @@ async def _conformance(
     force_expire: Callable[[Lease], None] | Callable[[Lease], Awaitable[None]],
     capacity: int,
     clock: Clock,
+    advance: Callable[[float], None] | None = None,
 ) -> None:
     if capacity < 1:
         raise ValueError(f"capacity must be >= 1, got {capacity}")
@@ -99,6 +100,10 @@ async def _conformance(
 
         # 2. One more acquirer finds every slot taken.
         await _expect_full(make_ops(), config, held, "with every slot held")
+        if advance is not None and _advance_near_deadline(advance, clock, held):
+            await _expect_full(
+                make_ops(), config, held, "just before the deadline of the acquires"
+            )
 
         # 3. Renew keeps the IDs and extends the deadline; it stores last_ts.
         ops0, lease0 = held[0]
@@ -117,6 +122,16 @@ async def _conformance(
                     f"{renewed.expires_at}"
                 )
         held[0] = (ops0, renewed)
+        if advance is not None and renewed.expires_at is not None:
+            # Renew the rest too, then move close to the renewed deadlines:
+            # the backend must still hold every slot.
+            for i in range(1, len(held)):
+                ops_i, lease_i = held[i]
+                held[i] = (ops_i, await ops_i.renew(lease_i, _TS_RENEW))
+            if _advance_near_deadline(advance, clock, held):
+                await _expect_full(
+                    make_ops(), config, held, "just before the deadline of the renews"
+                )
 
         # 4. Force expiry; a takeover gets the same IDs and the stored last_ts.
         await _call_expire(force_expire, renewed)
@@ -198,6 +213,28 @@ async def _conformance(
                 await ops.release(lease, _TS_RELEASE)
 
 
+def _advance_near_deadline(
+    advance: Callable[[float], None], clock: Clock, held: list[tuple[_Ops, Lease]]
+) -> bool:
+    """Advance to ``ttl_s / 5`` before the earliest held deadline.
+
+    That is the earliest point at which a lease manager fences such a lease,
+    so the backend must still hold every slot there. Returns False if no held
+    lease expires.
+    """
+    targets = [
+        lease.expires_at - lease.ttl_s / 5
+        for _, lease in held
+        if lease.expires_at is not None and lease.ttl_s is not None
+    ]
+    if not targets:
+        return False
+    delta = min(targets) - clock.monotonic()
+    if delta > 0:
+        advance(delta)
+    return True
+
+
 def _check_lease(
     lease: Lease, config: SnowflakeConfig, before: float, after: float, what: str
 ) -> None:
@@ -271,6 +308,7 @@ def provider_conformance(
     force_expire: Callable[[Lease], None],
     capacity: int,
     clock: Clock | None = None,
+    advance: Callable[[float], None] | None = None,
 ) -> None:
     """Check a sync provider against the provider contract; raise on failure.
 
@@ -287,6 +325,12 @@ def provider_conformance(
     ``(before, after + ttl_s]`` of the call. Every lease it holds is released
     on exit.
 
+    With ``advance``, the suite also moves time to ``ttl_s / 5`` before the
+    deadline (where a lease manager fences at the earliest) after the first
+    acquires and again after renewing every lease, and checks that the
+    backend still holds every slot. This catches a backend that frees slots
+    earlier than the ``expires_at`` it reports.
+
     Args:
         make_provider: Returns a new provider on the shared backend.
         config: Config passed to ``acquire``.
@@ -297,6 +341,10 @@ def provider_conformance(
         capacity: Number of slots the backend offers.
         clock: The clock the provider reads ``monotonic()`` from; defaults to
             :class:`~snowflakekit.clock.SystemClock`.
+        advance: Moves ``clock`` and the backend's notion of time forward by
+            the given seconds (for a ``FakeClock``:
+            ``lambda s: clock.advance(s * 1000)``). None skips the
+            near-deadline checks.
 
     Raises:
         AssertionError: The provider breaks the contract (the message says
@@ -324,6 +372,7 @@ def provider_conformance(
             force_expire=sync_expire,
             capacity=capacity,
             clock=clock or SystemClock(),
+            advance=advance,
         )
     )
 
@@ -335,6 +384,7 @@ async def aprovider_conformance(
     force_expire: Callable[[Lease], None] | Callable[[Lease], Awaitable[None]],
     capacity: int,
     clock: Clock | None = None,
+    advance: Callable[[float], None] | None = None,
 ) -> None:
     """Check an async provider against the provider contract; raise on failure.
 
@@ -348,6 +398,7 @@ async def aprovider_conformance(
         capacity: Number of slots the backend offers.
         clock: The clock the provider reads ``monotonic()`` from; defaults to
             :class:`~snowflakekit.clock.SystemClock`.
+        advance: As for :func:`provider_conformance`.
 
     Raises:
         AssertionError: The provider breaks the contract.
@@ -359,4 +410,5 @@ async def aprovider_conformance(
         force_expire=force_expire,
         capacity=capacity,
         clock=clock or SystemClock(),
+        advance=advance,
     )

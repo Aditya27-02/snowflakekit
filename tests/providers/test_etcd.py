@@ -403,13 +403,16 @@ def test_generator_uses_etcd_slot(etcd: FakeEtcd3Client, fake_clock: FakeClock) 
     assert etcd.lease_ids() == []
 
 
-def test_missing_extra(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_extra(
+    etcd: FakeEtcd3Client, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
     for name in [m for m in sys.modules if m == "etcd3gw" or m.startswith("etcd3gw.")]:
         monkeypatch.delitem(sys.modules, name)
     monkeypatch.setitem(sys.modules, "etcd3gw", None)  # type: ignore[arg-type]
     monkeypatch.delitem(sys.modules, "snowflakekit.providers.etcd")
+    module = importlib.import_module("snowflakekit.providers.etcd")
     with pytest.raises(MissingExtraError) as info:
-        importlib.import_module("snowflakekit.providers.etcd")
+        module.EtcdProvider(etcd, clock=fake_clock)
     assert info.value.extra == "etcd"
     assert "pip install 'snowflakekit[etcd]'" in str(info.value)
 
@@ -489,3 +492,72 @@ def test_integration_concurrent_acquire(
     p = EtcdProvider(client(), prefix=prefix, target="worker")
     for lease in results:
         p.release(lease, 1)
+
+
+# -- review fixes (S5.14) --------------------------------------------------------
+
+
+def test_acquire_on_huge_slot_space_is_fast(
+    etcd: FakeEtcd3Client, fake_clock: FakeClock
+) -> None:
+    import time
+
+    config = SnowflakeConfig.bits96()
+    assert slot_capacity(config, "combined") >= 2**32
+    provider = EtcdProvider(etcd, clock=fake_clock)  # type: ignore[arg-type]
+    started = time.perf_counter()
+    lease = provider.acquire(config)
+    assert time.perf_counter() - started < 1.0
+    provider.release(lease, 0)
+
+
+def test_acquire_caps_claim_attempts_per_round(
+    etcd: FakeEtcd3Client, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from snowflakekit.providers import etcd as etcd_mod
+
+    config = SnowflakeConfig(node_bits=0, worker_bits=10, node_id=0, worker_id=0)
+    provider = EtcdProvider(etcd, clock=fake_clock)  # type: ignore[arg-type]
+    calls: list[int] = []
+
+    def always_lose(slot: int, owner: bytes, lease_id: int) -> tuple[bool, None]:
+        calls.append(slot)
+        return False, None
+
+    monkeypatch.setattr(provider, "_claim", always_lose)
+    with pytest.raises(NoWorkerIdAvailableError):
+        provider.acquire(config)
+    per_round = etcd_mod._CLAIMS_PER_ROUND
+    assert per_round < 1024
+    assert len(calls) == etcd_mod._ACQUIRE_ROUNDS * per_round
+    assert etcd.lease_ids() == []
+
+
+def test_acquire_finds_last_free_slot(
+    etcd: FakeEtcd3Client, fake_clock: FakeClock
+) -> None:
+    config = SnowflakeConfig(node_bits=0, worker_bits=8, node_id=0, worker_id=0)
+    provider = EtcdProvider(etcd, clock=fake_clock)  # type: ignore[arg-type]
+    leases = [provider.acquire(config) for _ in range(256)]
+    assert len({lease.worker_id for lease in leases}) == 256
+    with pytest.raises(NoWorkerIdAvailableError):
+        provider.acquire(config)
+    provider.release(leases[123], 0)
+    assert provider.acquire(config).worker_id == leases[123].worker_id
+
+
+def test_module_imports_without_etcd3gw_and_construction_raises(
+    etcd: FakeEtcd3Client, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import snowflakekit.providers as providers
+
+    for name in [m for m in sys.modules if m == "etcd3gw" or m.startswith("etcd3gw.")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, "etcd3gw", None)  # type: ignore[arg-type]
+    monkeypatch.delitem(sys.modules, "snowflakekit.providers.etcd")
+    monkeypatch.delitem(vars(providers), "EtcdProvider", raising=False)
+    module = importlib.import_module("snowflakekit.providers.etcd")
+    assert hasattr(providers, "EtcdProvider")
+    with pytest.raises(MissingExtraError) as info:
+        module.EtcdProvider(etcd, clock=fake_clock)
+    assert info.value.extra == "etcd"

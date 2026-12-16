@@ -8,8 +8,10 @@ from typing import Literal
 from .core.config import (
     DEFAULT_EPOCH_MS,
     DISCORD_EPOCH_MS,
+    INSTAGRAM_EPOCH_MS,
     MASTODON_EPOCH_MS,
     SONYFLAKE_EPOCH_MS,
+    SONYFLAKE_V1_EPOCH_MS,
     TWITTER_EPOCH_MS,
     ClockKind,
     ClockPolicy,
@@ -20,8 +22,10 @@ from .errors import ConfigError
 
 __all__ = [
     "DISCORD_EPOCH_MS",
+    "INSTAGRAM_EPOCH_MS",
     "PRESETS",
     "SONYFLAKE_EPOCH_MS",
+    "SONYFLAKE_V1_EPOCH_MS",
     "TWITTER_EPOCH_MS",
     "PresetName",
     "bits32",
@@ -144,6 +148,9 @@ def sonyflake(
     Lifespan about 174 years from the epoch; 256 IDs per 10 ms per generator
     (25,600 IDs/s).
 
+    The epoch defaults to Sonyflake v2's epoch (2025-01-01); for IDs from
+    sony/sonyflake v1 pass ``epoch_ms=SONYFLAKE_V1_EPOCH_MS`` (2014-09-01).
+
     Args:
         epoch_ms: Unix epoch of the time field, in ms.
         node_id: This generator's node ID.
@@ -217,7 +224,7 @@ def discord(
 
 def instagram(
     *,
-    epoch_ms: int,
+    epoch_ms: int = INSTAGRAM_EPOCH_MS,
     node_id: int = 0,
     worker_id: int = 0,
     clock_backwards: ClockPolicy = "wait",
@@ -226,8 +233,11 @@ def instagram(
 ) -> SnowflakeConfig:
     """Instagram: 41 time / 13 shard (node) / 10 sequence, unsigned 64-bit.
 
-    Lifespan about 69.7 years from the epoch; 1024 IDs per ms per generator
-    (1,024,000 IDs/s). There is no default epoch, so ``epoch_ms`` is required.
+    The default epoch, ``INSTAGRAM_EPOCH_MS`` (2011-08-24 21:07:01.721 UTC),
+    decodes public Instagram IDs. 1024 IDs per ms per generator
+    (1,024,000 IDs/s). The time bits last about 69.7 years, but IDs set the
+    sign bit after about 34.8 years (2046-06-27 with the default epoch), so a
+    signed BIGINT column holds them only until then (see ``describe()``).
 
     Args:
         epoch_ms: Unix epoch of the time field, in ms.

@@ -20,6 +20,12 @@ Claiming a slot (:meth:`SqlLeaseProvider.acquire`):
 4. If every candidate was lost to a concurrent acquirer, read again (a few
    rounds), then raise :class:`~snowflakekit.errors.NoWorkerIdAvailableError`.
 
+The ``slot`` column is a 32-bit ``INTEGER`` on every dialect, so at most
+``2**31 - 1`` slots (0 to ``2**31 - 2``) are used even when the layout has
+more (``bits96`` with ``target="combined"`` has ``2**32``). Nobody keeps two
+billion rows in a lease table, and the bound of ``slot < ?`` then fits the
+column type on every driver.
+
 Every operation runs in its own short transaction on a fresh connection from
 ``connect()``, which is closed afterwards. No connection is shared between
 threads (``sqlite3`` forbids it by default) or across ``fork()``.
@@ -46,6 +52,9 @@ is validated against ``^[A-Za-z_][A-Za-z0-9_]{0,62}$``. A dialect sets:
   conflict and reports it as row count 0 (``INSERT OR IGNORE INTO`` /
   ``INSERT INTO ... ON CONFLICT DO NOTHING`` / ``INSERT IGNORE INTO``).
 - ``table_options``: text after the ``CREATE TABLE`` column list.
+- ``max_text_len``: longest ``namespace``/``owner`` the column holds, or
+  None for no limit. Longer values are refused at construction, since some
+  databases (MySQL's ``INSERT IGNORE``) would truncate them silently.
 
 The driver must report the number of matched rows in ``cursor.rowcount`` for
 ``UPDATE`` (MySQL reports *changed* rows unless the client sets
@@ -97,6 +106,9 @@ _PLACEHOLDERS = {"qmark": "?", "format": "%s", "pyformat": "%s"}
 _TARGETS = ("worker", "node", "combined")
 # Read-and-claim rounds before giving up under heavy contention.
 _ACQUIRE_ROUNDS = 8
+# Slots used at most: the ``slot`` column is a signed 32-bit INTEGER, so this
+# is also the largest bound ``slot < ?`` can carry.
+_SLOT_LIMIT = 2**31 - 1
 
 
 class DBAPIConnection(Protocol):
@@ -145,6 +157,8 @@ class SqlStatements:
         insert: ``(namespace, slot, owner, ttl_s)``; row count 0 on conflict.
         renew: ``(ttl_s, ts, ts, namespace, slot, owner)``.
         release: ``(ts, ts, namespace, slot, owner)``.
+        abandon: ``(namespace, slot, owner)``; frees a row whose claim may
+            or may not have committed, leaving ``last_ts`` as it is.
     """
 
     create_table: str
@@ -154,6 +168,7 @@ class SqlStatements:
     insert: str
     renew: str
     release: str
+    abandon: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +191,8 @@ class SqlDialect:
         insert_suffix: Text after ``VALUES (...)`` (e.g.
             ``" ON CONFLICT DO NOTHING"``).
         table_options: Text after the ``CREATE TABLE`` column list.
+        max_text_len: Longest ``namespace``/``owner`` (in characters) the
+            ``text_type`` column holds; None for no limit.
     """
 
     name: str
@@ -188,6 +205,7 @@ class SqlDialect:
     insert_prefix: str = "INSERT INTO"
     insert_suffix: str = " ON CONFLICT DO NOTHING"
     table_options: str = ""
+    max_text_len: int | None = None
 
     def statements(self, table: str) -> SqlStatements:
         """Build every statement for ``table``.
@@ -253,6 +271,9 @@ class SqlDialect:
                 f"UPDATE {table} SET owner = NULL, expires_at = {now}, "
                 f"last_ts = {max_ts} WHERE {mine}"
             ),
+            abandon=(
+                f"UPDATE {table} SET owner = NULL, expires_at = {now} WHERE {mine}"
+            ),
         )
 
 
@@ -290,6 +311,19 @@ def _check_table(table: str) -> None:
         )
 
 
+def _check_text_len(dialect: SqlDialect, **values: str | None) -> None:
+    limit = dialect.max_text_len
+    if limit is None:
+        return
+    for name, value in values.items():
+        if value is not None and len(value) > limit:
+            raise ConfigError(
+                f"{name} is {len(value)} characters; the {dialect.name} column "
+                f"holds at most {limit}",
+                field=name,
+            )
+
+
 def _default_owner() -> str:
     return f"{socket.gethostname()[:64]}:{os.getpid()}:{uuid.uuid4()}"
 
@@ -316,8 +350,9 @@ class SqlLeaseProvider:
         clock: Clock for local deadlines.
 
     Raises:
-        ConfigError: Invalid table name, dialect, ``ttl_s``, ``target`` or
-            ``owner``.
+        ConfigError: Invalid table name, dialect, ``ttl_s``, ``target``,
+            ``namespace`` or ``owner`` (including one longer than the
+            dialect's ``max_text_len``).
     """
 
     def __init__(
@@ -346,6 +381,7 @@ class SqlLeaseProvider:
             raise ConfigError("namespace must be a str", field="namespace")
         if owner is not None and (not isinstance(owner, str) or not owner):
             raise ConfigError("owner must be a non-empty str", field="owner")
+        _check_text_len(dialect, namespace=namespace, owner=owner)
         self._connect = connect
         self.dialect = dialect
         self.table = table
@@ -385,7 +421,7 @@ class SqlLeaseProvider:
             NoWorkerIdAvailableError: Every slot is held.
             ProviderError: The database failed.
         """
-        capacity = slot_capacity(config, self.target)
+        capacity = min(slot_capacity(config, self.target), _SLOT_LIMIT)
         owner = self.owner if self.owner is not None else _default_owner()
         ns = self.namespace
         for _ in range(_ACQUIRE_ROUNDS):

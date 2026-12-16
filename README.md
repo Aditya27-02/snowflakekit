@@ -72,7 +72,7 @@ print(info.timestamp_ms, info.worker_id, info.sequence)
 | `twitter()` | 63 | same, Twitter's 2010 epoch | 4096 | 2080-07-10 |
 | `sonyflake()` | 63 | 39 time (10 ms), 8 seq, 16 node | 256 | 2199-03-19 |
 | `discord()` | 64, unsigned | 42 time, 5 node, 5 worker, 12 seq | 4096 | 2154-05-15 |
-| `instagram(epoch_ms=...)` | 64, unsigned | 41 time, 13 node, 10 seq | 1024 | 69 years after your epoch |
+| `instagram()` | 64, unsigned | 41 time, 13 node, 10 seq, Instagram's 2011 epoch | 1024 | 2081-04-30 |
 | `mastodon()` | 64, unsigned | 48 time, 16 seq | 65536 | about 8,900 years |
 | `js_safe()` | 53 | 41 time, 4 worker, 8 seq | 256 | 2094-04-17 |
 | `bits48()` | 48 | 31 time (1 s), 3 node, 3 worker, 11 seq | 2048 | 2092-08-29 |

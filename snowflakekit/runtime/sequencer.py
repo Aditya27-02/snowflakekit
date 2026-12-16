@@ -32,11 +32,15 @@ class SequencerState:
         high_water_ms: Largest ``now_ms - epoch_ms`` seen by an issued ID
             (-1 = none). It tells a real backwards clock step apart from
             the lead the ``logical`` policy borrows on sequence exhaustion.
+        floor_unit: The highest lease-handover floor applied (-1 = none).
+            It tells a clock that is behind another host's last timestamp
+            apart from a clock that stepped back on this host.
     """
 
     last_unit: int = -1
     sequence: int = 0
     high_water_ms: int = -1
+    floor_unit: int = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +138,40 @@ def _next_in_unit(
     return Issue(nxt, 0, backwards_ms)
 
 
+def _from_floor(state: SequencerState, elapsed: int, cfg: StepConfig) -> bool:
+    """Whether the lead over the clock comes from a handover floor.
+
+    True when this host's clock never reached the floored unit (the floor is
+    another host's timestamp) and this host's own backwards step, if any, is
+    within the limit on its own.
+    """
+    floor = state.floor_unit
+    if floor < 0 or floor * cfg.time_unit_ms <= state.high_water_ms:
+        return False
+    return _real_skew(state, elapsed) <= cfg.max_backwards_ms
+
+
+def _backwards_error(
+    state: SequencerState, elapsed: int, behind_ms: int, cfg: StepConfig
+) -> ClockMovedBackwardsError:
+    if not _from_floor(state, elapsed, cfg):
+        return ClockMovedBackwardsError(behind_ms, limit_ms=cfg.max_backwards_ms)
+    return ClockMovedBackwardsError(
+        behind_ms,
+        limit_ms=cfg.max_backwards_ms,
+        handover=True,
+        message=(
+            f"The previous holder of this worker ID issued IDs up to "
+            f"{behind_ms} ms ahead of this host's clock (limit "
+            f"{cfg.max_backwards_ms} ms, policy {cfg.policy!r}); refusing to "
+            "issue IDs. The two hosts' clocks disagree: sync both with NTP, "
+            "or tolerate the skew with clock_backwards='wait' (waits it out) "
+            "or 'logical' (issues ahead of the clock) and a max_backwards_ms "
+            "above it."
+        ),
+    )
+
+
 def step(state: SequencerState, now_ms: int, cfg: StepConfig) -> Issue | Wait:
     """Advance ``state`` by one ID, or say how long to wait.
 
@@ -182,7 +220,7 @@ def step(state: SequencerState, now_ms: int, cfg: StepConfig) -> Issue | Wait:
     # The clock is behind the last issued unit.
     behind_ms = last * cfg.time_unit_ms - elapsed
     if behind_ms > cfg.max_backwards_ms or cfg.policy == "raise":
-        raise ClockMovedBackwardsError(behind_ms, limit_ms=cfg.max_backwards_ms)
+        raise _backwards_error(state, elapsed, behind_ms, cfg)
     if cfg.policy == "wait":
         return Wait(behind_ms / 1000, "backwards", behind_ms)
     return _next_in_unit(state, elapsed, cfg, _real_skew(state, elapsed))
@@ -247,13 +285,25 @@ def skew_ms(state: SequencerState, now_ms: int, cfg: StepConfig) -> int:
     return _real_skew(state, elapsed)
 
 
-def apply_floor(state: SequencerState, unit: int, cfg: StepConfig) -> None:
+def apply_floor(
+    state: SequencerState, unit: int, cfg: StepConfig, *, handover: bool = True
+) -> None:
     """Make the next ID land after ``unit`` (lease handover).
 
     If ``unit >= state.last_unit``, the state moves to the end of ``unit``
     (sequence exhausted), so the next ID is in a later unit. A lower floor
     changes nothing.
+
+    Args:
+        state: The sequencer state; updated in place.
+        unit: The time unit the next ID must come after.
+        cfg: Precomputed step parameters.
+        handover: ``unit`` is another holder's last timestamp (recorded so a
+            clock behind it is reported as cross-host skew). False when the
+            floor is this generator's own last unit.
     """
     if unit >= state.last_unit:
+        if handover:
+            state.floor_unit = unit
         state.last_unit = unit
         state.sequence = cfg.max_sequence

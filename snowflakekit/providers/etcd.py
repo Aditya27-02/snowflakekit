@@ -16,8 +16,10 @@ Claiming a slot (:meth:`EtcdProvider.acquire`) is one etcd transaction per
 candidate slot: compare ``create_revision == 0`` on the worker key, and on
 success put the owner token under the lease and read ``last_ts`` in the same
 transaction. etcd transactions are serialisable, so two acquirers can never
-both win a slot. One range read of the worker keys first picks the free
-slots, tried from a random start so concurrent acquirers rarely collide.
+both win a slot. One range read of the worker keys first finds the held
+slots; the free ones are then walked lazily from a random start (so
+concurrent acquirers rarely collide), with a bounded number of claim
+attempts per read, so a huge slot space costs no memory.
 
 ``last_ts`` is updated with compare-and-swap on its ``mod_revision`` (retried
 on contention), so it only grows. On renew the same transaction also compares
@@ -38,7 +40,7 @@ import os
 import random
 import socket
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, TypeVar, cast
 
 from ..errors import (
@@ -51,11 +53,6 @@ from ..errors import (
 )
 from ..runtime.clock import SystemClock
 from .base import Lease, SlotTarget, slot_capacity, split_slot
-
-try:
-    from etcd3gw.exceptions import Etcd3Exception
-except ImportError as _exc:  # pragma: no cover - exercised in a subprocess test
-    raise MissingExtraError("etcd", "etcd3gw") from _exc
 
 if TYPE_CHECKING:
     from etcd3gw.client import Etcd3Client
@@ -70,6 +67,8 @@ _T = TypeVar("_T")
 _TARGETS = ("worker", "node", "combined")
 # Read-and-claim rounds before giving up under heavy contention.
 _ACQUIRE_ROUNDS = 8
+# Claim transactions per round before the held slots are read again.
+_CLAIMS_PER_ROUND = 64
 # Compare-and-swap attempts for one last_ts update.
 _CAS_ATTEMPTS = 16
 
@@ -146,6 +145,15 @@ def _parse_ts(kvs: list[_Json], key: bytes) -> tuple[int | None, int]:
     return value, int(cast("str", kv.get("mod_revision", 0)))
 
 
+def _import_etcd3gw() -> type[Exception]:
+    """Import etcd3gw lazily; return its base exception class."""
+    try:
+        from etcd3gw.exceptions import Etcd3Exception
+    except ImportError as exc:
+        raise MissingExtraError("etcd", "etcd3gw") from exc
+    return Etcd3Exception
+
+
 def _is_lease_not_found(exc: BaseException) -> bool:
     detail = getattr(exc, "detail_text", None)
     return isinstance(detail, str) and "lease not found" in detail
@@ -171,6 +179,7 @@ class EtcdProvider:
         clock: Clock for local deadlines.
 
     Raises:
+        MissingExtraError: etcd3gw is not installed.
         ConfigError: Invalid ``prefix``, ``namespace``, ``ttl_s`` or
             ``target``.
     """
@@ -185,6 +194,7 @@ class EtcdProvider:
         target: SlotTarget = "combined",
         clock: Clock | None = None,
     ) -> None:
+        self._etcd_error = _import_etcd3gw()
         if isinstance(ttl_s, bool) or not (
             isinstance(ttl_s, int | float) and math.isfinite(ttl_s) and ttl_s > 0
         ):
@@ -242,12 +252,7 @@ class EtcdProvider:
                 used = self._used_slots(capacity)
                 if len(used) >= capacity:
                     break
-                start = random.randrange(capacity)
-                free = sorted(
-                    (s for s in range(capacity) if s not in used),
-                    key=lambda s: (s - start) % capacity,
-                )
-                for slot in free:
+                for slot in self._candidates(capacity, used):
                     won, last_ts = self._claim(slot, owner, etcd_lease.id)
                     if won:
                         node_id, worker_id = split_slot(slot, config, self.target)
@@ -338,13 +343,30 @@ class EtcdProvider:
         return token
 
     @staticmethod
-    def _call(fn: Callable[[], _T]) -> _T:
+    def _candidates(capacity: int, used: set[int]) -> Iterator[int]:
+        """Yield up to ``_CLAIMS_PER_ROUND`` free slots from a random start.
+
+        Lazy: it skips at most ``len(used)`` held slots, so a huge
+        ``capacity`` costs neither time nor memory.
+        """
+        start = random.randrange(capacity)
+        yielded = 0
+        for i in range(capacity):
+            slot = (start + i) % capacity
+            if slot in used:
+                continue
+            yield slot
+            yielded += 1
+            if yielded >= _CLAIMS_PER_ROUND:
+                return
+
+    def _call(self, fn: Callable[[], _T]) -> _T:
         try:
             return fn()
         except SnowflakeError:
             raise
-        except Etcd3Exception as exc:
-            detail = exc.detail_text or ""
+        except self._etcd_error as exc:
+            detail = getattr(exc, "detail_text", None) or ""
             raise ProviderError(f"etcd: {exc!r} {detail}".rstrip()) from exc
         except Exception as exc:
             raise ProviderError(f"etcd: {exc!r}") from exc

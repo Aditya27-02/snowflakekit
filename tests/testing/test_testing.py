@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from dataclasses import replace
 
 import pytest
@@ -474,4 +475,83 @@ def test_conformance_argument_errors(
             force_expire=async_expire,  # type: ignore[arg-type]
             capacity=8,
             clock=fake_clock,
+        )
+
+
+# --- conformance: advance (S5.12) -------------------------------------------
+
+
+class EarlyFree(MemoryProvider):
+    """Reports expires_at = before + ttl_s but its backend frees at ttl_s / 2."""
+
+    def __init__(self, registry: MemoryRegistry) -> None:
+        super().__init__(registry, ttl_s=10.0, target="worker")
+
+    def _shorten(self, lease: Lease) -> None:
+        token = lease.token
+        entry = self.registry._held[("worker", token.slot)]  # type: ignore[attr-defined]
+        entry.expires_at -= 5
+
+    def acquire(self, config: SnowflakeConfig) -> Lease:
+        lease = super().acquire(config)
+        self._shorten(lease)
+        return lease
+
+    def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:
+        renewed = super().renew(lease, last_timestamp_ms)
+        self._shorten(renewed)
+        return renewed
+
+
+def test_conformance_advance_catches_early_free(
+    registry: MemoryRegistry, fake_clock: FakeClock
+) -> None:
+    def run(advance: Callable[[float], None] | None) -> None:
+        provider_conformance(
+            lambda: EarlyFree(registry),
+            config=SMALL,
+            force_expire=registry.expire,
+            capacity=4,
+            clock=fake_clock,
+            advance=advance,
+        )
+
+    run(None)  # without advance the bug goes unnoticed
+    with pytest.raises(AssertionError, match="just before the deadline"):
+        run(lambda s: fake_clock.advance(s * 1000))
+
+
+@pytest.mark.parametrize("target", ["combined", "worker", "node"])
+def test_memory_provider_conforms_with_advance(
+    registry: MemoryRegistry, fake_clock: FakeClock, target: SlotTarget
+) -> None:
+    provider_conformance(
+        lambda: registry.provider(target=target),
+        config=SMALL,
+        force_expire=registry.expire,
+        capacity=slot_capacity(SMALL, target),
+        clock=fake_clock,
+        advance=lambda s: fake_clock.advance(s * 1000),
+    )
+
+
+async def test_async_conformance_with_advance(
+    registry: MemoryRegistry, fake_clock: FakeClock
+) -> None:
+    await aprovider_conformance(
+        lambda: AsyncMemoryProvider(registry.provider()),
+        config=SMALL,
+        force_expire=registry.expire,
+        capacity=8,
+        clock=fake_clock,
+        advance=lambda s: fake_clock.advance(s * 1000),
+    )
+    with pytest.raises(AssertionError, match="just before the deadline"):
+        await aprovider_conformance(
+            lambda: AsyncMemoryProvider(EarlyFree(registry)),
+            config=SMALL,
+            force_expire=registry.expire,
+            capacity=4,
+            clock=fake_clock,
+            advance=lambda s: fake_clock.advance(s * 1000),
         )

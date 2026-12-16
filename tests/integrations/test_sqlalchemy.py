@@ -37,6 +37,7 @@ def test_mapped_column_inserts_increasing_ids() -> None:
         s.add_all([Item() for _ in range(20)])
         s.commit()
         ids = [i.id for i in s.scalars(select(Item).order_by(Item.id))]
+    engine.dispose()
     assert len(set(ids)) == 20
     assert ids == sorted(ids)
     assert all(parse_with(gen.config, i).worker_id == 1 for i in ids)
@@ -53,6 +54,7 @@ def test_core_column_inserts_ids() -> None:
         for _ in range(3):
             c.execute(insert(t))
         ids = [r[0] for r in c.execute(select(t.c.id).order_by(t.c.id))]
+    engine.dispose()
     assert len(set(ids)) == 3 and ids == sorted(ids)
 
 

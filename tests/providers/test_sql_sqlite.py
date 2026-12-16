@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -42,7 +43,7 @@ def connector(path: Path) -> Callable[[], DBAPIConnection]:
 
 
 def rows(path: Path) -> list[tuple[object, ...]]:
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn:
         return conn.execute(
             f"SELECT namespace, slot, owner, last_ts FROM {TABLE} ORDER BY slot"
         ).fetchall()
@@ -200,7 +201,7 @@ def test_valid_table_name(db: Path) -> None:
     name = "_A" + "b" * 61
     provider = SqlLeaseProvider(connector(db), table=name)
     provider.acquire(SnowflakeConfig())
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn:
         assert conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone() == (1,)
 
 

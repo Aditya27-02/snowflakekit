@@ -48,11 +48,16 @@ def test_import_does_not_load_optional_dependencies() -> None:
 
 # (extra, packages hidden from import, code that reaches the provider)
 MISSING = [
-    ("redis", ["redis"], "from snowflakekit.providers import RedisProvider"),
     (
         "redis",
         ["redis"],
-        "from snowflakekit.providers import AsyncRedisProvider",
+        "from snowflakekit.providers import RedisProvider\nRedisProvider(object())",
+    ),
+    (
+        "redis",
+        ["redis"],
+        "from snowflakekit.providers import AsyncRedisProvider\n"
+        "AsyncRedisProvider(object())",
     ),
     (
         "postgres",
@@ -72,7 +77,11 @@ MISSING = [
         "from snowflakekit.providers import ZooKeeperProvider\n"
         "ZooKeeperProvider(object())",
     ),
-    ("etcd", ["etcd3gw"], "from snowflakekit.providers import EtcdProvider"),
+    (
+        "etcd",
+        ["etcd3gw"],
+        "from snowflakekit.providers import EtcdProvider\nEtcdProvider(object())",
+    ),
     (
         "settings",
         ["pydantic", "pydantic_settings"],

@@ -10,9 +10,12 @@ namespace carries the same hash tag, so the scripts also run on Redis Cluster:
 Acquire, renew and release are each **one Lua script**, so ownership can never
 change between the check and the write:
 
-- Acquire tries ``SET NX PX`` on each slot, starting from a random slot and
-  wrapping around, and returns ``[slot, last_ts]`` for the first one it wins
-  (nil when every slot is taken).
+- Acquire tries ``SET NX PX`` on a window of at most 1024 consecutive slots
+  (wrapping around) and returns ``[slot, last_ts]`` for the first one it
+  wins, or nil when the whole window is taken. The client starts at a random
+  slot and runs the script window after window until it wins or has tried
+  every slot, so each claim is atomic and no script call blocks Redis for
+  long.
 - Renew runs ``PEXPIRE`` only if the key still holds this lease's token, and
   returns 0 otherwise (:class:`~snowflakekit.errors.LeaseLostError`).
 - Release runs ``DEL`` only if the key still holds this lease's token.
@@ -27,7 +30,7 @@ never later than Redis's.
 The acquire script touches slot keys it builds from the hash-tagged prefix
 rather than keys passed in ``KEYS``; they share one hash tag, so they live on
 the same cluster node. When nearly every slot is taken, one acquire costs
-``O(capacity)`` inside Redis.
+``O(capacity)`` probes in total, split into ``capacity / 1024`` script calls.
 """
 
 from __future__ import annotations
@@ -37,8 +40,9 @@ import os
 import random
 import socket
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, NoReturn, TypeVar
 
 from ..errors import (
@@ -51,14 +55,10 @@ from ..errors import (
 from ..runtime.clock import SystemClock
 from .base import Lease, SlotTarget, slot_capacity, split_slot
 
-try:
+if TYPE_CHECKING:
     import redis
     import redis.asyncio
-    from redis.exceptions import RedisError
-except ImportError as exc:  # pragma: no cover - exercised with sys.modules patched
-    raise MissingExtraError("redis", "redis") from exc
 
-if TYPE_CHECKING:
     from ..core.config import SnowflakeConfig
     from ..runtime.clock import Clock
 
@@ -66,6 +66,8 @@ __all__ = ["AsyncRedisProvider", "RedisProvider"]
 
 _T = TypeVar("_T")
 _TARGETS = ("worker", "node", "combined")
+# Most slots one acquire script call probes.
+_PROBES_PER_CALL = 1024
 
 # Lua: store max(stored, given) for one slot in the last_ts hash.
 _STORE_MAX = """
@@ -78,15 +80,17 @@ end
 """
 
 # KEYS[1] = last_ts hash.
-# ARGV = slot key prefix, capacity, start slot, owner token, ttl in ms.
-# Returns {slot, last_ts or nil}, or nil when every slot is taken.
+# ARGV = slot key prefix, capacity, start slot, slots to probe, owner token,
+# ttl in ms.
+# Returns {slot, last_ts or nil}, or nil when every probed slot is taken.
 _ACQUIRE_LUA = """
 local prefix = ARGV[1]
 local capacity = tonumber(ARGV[2])
 local start = tonumber(ARGV[3])
-for i = 0, capacity - 1 do
+local count = tonumber(ARGV[4])
+for i = 0, count - 1 do
   local slot = (start + i) % capacity
-  if redis.call('SET', prefix .. slot, ARGV[4], 'NX', 'PX', ARGV[5]) then
+  if redis.call('SET', prefix .. slot, ARGV[5], 'NX', 'PX', ARGV[6]) then
     return {slot, redis.call('HGET', KEYS[1], tostring(slot))}
   end
 end
@@ -137,6 +141,15 @@ def _default_owner() -> str:
     return f"{socket.gethostname()[:64]}:{os.getpid()}:{uuid.uuid4()}"
 
 
+def _import_redis() -> type[Exception]:
+    """Import redis lazily; return its base exception class."""
+    try:
+        from redis.exceptions import RedisError
+    except ImportError as exc:
+        raise MissingExtraError("redis", "redis") from exc
+    return RedisError
+
+
 def _provider_error(op: str, exc: BaseException) -> NoReturn:
     raise ProviderError(f"redis {op} failed: {exc}") from exc
 
@@ -158,6 +171,7 @@ class _RedisLeases:
         target: SlotTarget,
         clock: Clock | None,
     ) -> None:
+        self._redis_error = _import_redis()
         if not isinstance(namespace, str) or not namespace:
             raise ConfigError("namespace must be a non-empty str", field="namespace")
         if "{" in namespace or "}" in namespace:
@@ -191,17 +205,21 @@ class _RedisLeases:
     def _slot_key(self, slot: int) -> str:
         return f"{self._slot_prefix}{slot}"
 
-    def _acquire_args(
-        self, config: SnowflakeConfig
-    ) -> tuple[int, str, list[str | int]]:
-        capacity = slot_capacity(config, self.target)
-        owner = _default_owner()
+    def _acquire_windows(self, capacity: int, owner: str) -> Iterator[list[str | int]]:
+        """Yield the script args of each window, from a random start."""
         start = random.randrange(capacity)
-        return (
-            capacity,
-            owner,
-            [self._slot_prefix, capacity, start, owner, self._ttl_ms],
-        )
+        done = 0
+        while done < capacity:
+            count = min(_PROBES_PER_CALL, capacity - done)
+            yield [
+                self._slot_prefix,
+                capacity,
+                (start + done) % capacity,
+                count,
+                owner,
+                self._ttl_ms,
+            ]
+            done += count
 
     def _acquired(
         self,
@@ -288,6 +306,7 @@ class RedisProvider(_RedisLeases):
         clock: Clock for local deadlines.
 
     Raises:
+        MissingExtraError: redis-py is not installed.
         ConfigError: ``namespace``, ``ttl_s`` or ``target`` is invalid.
     """
 
@@ -306,11 +325,10 @@ class RedisProvider(_RedisLeases):
         self._renew_script = client.register_script(_RENEW_LUA)
         self._release_script = client.register_script(_RELEASE_LUA)
 
-    @staticmethod
-    def _run(op: str, call: Callable[[], _T]) -> _T:
+    def _run(self, op: str, call: Callable[[], _T]) -> _T:
         try:
             return call()
-        except RedisError as exc:
+        except self._redis_error as exc:
             _provider_error(op, exc)
 
     def acquire(self, config: SnowflakeConfig) -> Lease:
@@ -326,12 +344,16 @@ class RedisProvider(_RedisLeases):
             NoWorkerIdAvailableError: Every slot is taken.
             ProviderError: Redis failed.
         """
-        capacity, owner, args = self._acquire_args(config)
+        capacity = slot_capacity(config, self.target)
+        owner = _default_owner()
         before = self.clock.monotonic()
-        reply = self._run(
-            "acquire",
-            lambda: self._acquire_script(keys=[self._last_ts_key], args=args),
-        )
+        reply: object = None
+        for args in self._acquire_windows(capacity, owner):
+            before = self.clock.monotonic()
+            call = partial(self._acquire_script, keys=[self._last_ts_key], args=args)
+            reply = self._run("acquire", call)
+            if reply:
+                break
         return self._acquired(reply, config, capacity, owner, before)
 
     def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:
@@ -380,6 +402,7 @@ class AsyncRedisProvider(_RedisLeases):
         clock: Clock for local deadlines.
 
     Raises:
+        MissingExtraError: redis-py is not installed.
         ConfigError: ``namespace``, ``ttl_s`` or ``target`` is invalid.
     """
 
@@ -398,11 +421,10 @@ class AsyncRedisProvider(_RedisLeases):
         self._renew_script = client.register_script(_RENEW_LUA)
         self._release_script = client.register_script(_RELEASE_LUA)
 
-    @staticmethod
-    async def _run(op: str, call: Callable[[], Awaitable[_T]]) -> _T:
+    async def _run(self, op: str, call: Callable[[], Awaitable[_T]]) -> _T:
         try:
             return await call()
-        except RedisError as exc:
+        except self._redis_error as exc:
             _provider_error(op, exc)
 
     async def acquire(self, config: SnowflakeConfig) -> Lease:
@@ -418,12 +440,16 @@ class AsyncRedisProvider(_RedisLeases):
             NoWorkerIdAvailableError: Every slot is taken.
             ProviderError: Redis failed.
         """
-        capacity, owner, args = self._acquire_args(config)
+        capacity = slot_capacity(config, self.target)
+        owner = _default_owner()
         before = self.clock.monotonic()
-        reply = await self._run(
-            "acquire",
-            lambda: self._acquire_script(keys=[self._last_ts_key], args=args),
-        )
+        reply: object = None
+        for args in self._acquire_windows(capacity, owner):
+            before = self.clock.monotonic()
+            call = partial(self._acquire_script, keys=[self._last_ts_key], args=args)
+            reply = await self._run("acquire", call)
+            if reply:
+                break
         return self._acquired(reply, config, capacity, owner, before)
 
     async def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:

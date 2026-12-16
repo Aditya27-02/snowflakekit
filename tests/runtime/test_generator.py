@@ -24,9 +24,10 @@ from snowflakekit import (
     TimeExhaustedError,
     presets,
 )
+from snowflakekit.errors import LeaseLostError
 from snowflakekit.providers.base import Lease
 from snowflakekit.runtime.clock import SystemClock
-from snowflakekit.testing import FakeClock
+from snowflakekit.testing import FakeClock, MemoryRegistry
 
 T0 = 1_767_225_600_000  # FakeClock default, 2026-01-01 UTC
 REAL_NOW_MS = time.time_ns() // 1_000_000
@@ -496,6 +497,9 @@ class FakeHolder:
     def note_issued(self, timestamp_ms: int) -> None:
         self.noted.append(timestamp_ms)
 
+    def bind_loop(self) -> None:
+        self.calls.append("bind_loop")
+
     def after_fork_in_child(self) -> None:
         self.calls.append("after_fork")
         self.lease = None
@@ -633,6 +637,62 @@ async def test_async_provider(holder: FakeHolder, fake_clock: FakeClock) -> None
     assert holder.calls == ["aensure", "aclose"]
 
 
+def test_async_methods_rebind_heartbeat_on_a_new_loop(
+    holder: FakeHolder, fake_clock: FakeClock
+) -> None:
+    gen = SnowflakeGenerator(worker_ids=AsyncLeaseProvider(), clock=fake_clock)
+
+    async def first() -> None:
+        await gen.astart()
+        await gen.anext_id()
+        await gen.anext_ids(2)
+
+    asyncio.run(first())
+    assert holder.calls == ["aensure"]  # same loop: no rebind
+    asyncio.run(gen.anext_id())
+    assert holder.calls == ["aensure", "bind_loop"]
+    asyncio.run(gen.anext_ids(2))
+    assert holder.calls == ["aensure", "bind_loop", "bind_loop"]
+
+
+def test_lease_renews_in_a_second_event_loop() -> None:
+    registry = MemoryRegistry(SystemClock())
+
+    class Renews:
+        def __init__(self) -> None:
+            self.inner = registry.provider(target="worker", ttl_s=0.6)
+            self.renews = 0
+
+        async def acquire(self, config: SnowflakeConfig) -> Lease:
+            return self.inner.acquire(config)
+
+        async def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:
+            self.renews += 1
+            return self.inner.renew(lease, last_timestamp_ms)
+
+        async def release(self, lease: Lease, last_timestamp_ms: int) -> None:
+            self.inner.release(lease, last_timestamp_ms)
+
+    provider = Renews()
+    gen = SnowflakeGenerator(worker_ids=provider)
+
+    async def first() -> None:
+        await gen.anext_id()
+        await asyncio.sleep(0.3)
+
+    asyncio.run(first())
+    before = provider.renews
+
+    async def second() -> None:
+        await gen.anext_id()  # lease still unfenced: no aensure on this path
+        await asyncio.sleep(0.8)
+        await gen.aclose()
+
+    asyncio.run(second())
+    # The heartbeat (every ttl/3 = 0.2 s) runs in the second loop too.
+    assert provider.renews - before >= 2
+
+
 def test_lease_generator_after_fork_reacquires(
     holder: FakeHolder, fake_clock: FakeClock
 ) -> None:
@@ -698,3 +758,71 @@ async def test_wide_layouts_unique_under_gather(
     ids = await asyncio.gather(*(one() for _ in range(5_000)))
     assert len(set(ids)) == 5_000
     assert all(0 <= i < 2**bits for i in ids)
+
+
+# -- host suspend and handover floor -------------------------------------------
+
+
+class _OneSlotBackend:
+    """A provider whose slot expires on the backend's own (wall) time."""
+
+    def __init__(self, clock: FakeClock, *, last_ms: int | None = None) -> None:
+        self.clock = clock
+        self.last_ms = last_ms
+        self.expires_ms: int | None = None
+        self.acquires = 0
+
+    def acquire(self, config: object) -> Lease:
+        now = self.clock.now_ms()
+        if self.expires_ms is not None and now < self.expires_ms:
+            raise RuntimeError("slot held")
+        if self.expires_ms is not None:
+            raise RuntimeError("slot given to another process")
+        self.acquires += 1
+        self.expires_ms = now + 30_000
+        return Lease(
+            0,
+            1,
+            expires_at=self.clock.monotonic() + 30,
+            ttl_s=30,
+            last_timestamp_ms=self.last_ms,
+        )
+
+    def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:
+        if self.expires_ms is None or self.clock.now_ms() >= self.expires_ms:
+            self.expires_ms = -1  # expired on the backend: given away
+            raise LeaseLostError("slot expired on the backend")
+        self.expires_ms = self.clock.now_ms() + 30_000
+        return Lease(0, 1, expires_at=self.clock.monotonic() + 30, ttl_s=30)
+
+    def release(self, lease: Lease, last_timestamp_ms: int) -> None:
+        pass
+
+
+def _leased(backend: _OneSlotBackend, clock: FakeClock) -> SnowflakeGenerator:
+    g = SnowflakeGenerator(worker_ids=backend, clock=clock)
+    g._holder._heartbeat = False  # type: ignore[attr-defined]
+    return g
+
+
+def test_suspend_past_ttl_fences_the_lease() -> None:
+    # SystemClock.monotonic() counts suspended time (CLOCK_BOOTTIME on
+    # Linux), so a suspend moves the wall clock and the monotonic clock
+    # together, which FakeClock.advance models.
+    clock = FakeClock()
+    backend = _OneSlotBackend(clock)
+    g = _leased(backend, clock)
+    g.next_id()
+    clock.advance(120_000)
+    with pytest.raises(RuntimeError, match="another process"):
+        g.next_id()
+    assert backend.acquires == 1
+
+
+def test_handover_floor_ahead_of_clock_names_cross_host_skew() -> None:
+    clock = FakeClock()
+    g = _leased(_OneSlotBackend(clock, last_ms=clock.now_ms() + 50), clock)
+    with pytest.raises(ClockMovedBackwardsError, match="previous holder") as info:
+        g.next_id()
+    assert "50 ms ahead of this host's clock" in str(info.value)
+    assert "NTP" in str(info.value)

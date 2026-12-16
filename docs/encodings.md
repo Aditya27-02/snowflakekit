@@ -86,8 +86,12 @@ assert [codec.decode(t) for t in unpadded] != sorted(numbers)  # "10" < "9" as t
 If the text is a primary key or a sort key, always pad it with `width="auto"`. Mixed-case
 codecs (`base62`, `base58`) sort by ASCII, so uppercase letters come before lowercase. That
 is stable and matches integer order. It does not match a case-insensitive collation, which
-some databases apply to text columns by default. Use a binary collation for such columns, or
-store the integer.
+some databases apply to text columns by default (MySQL `*_ci`, SQL Server `*_CI_*`). There,
+`"a"` and `"A"` compare equal, so two different `base62` or `base58` IDs can collide in a
+unique index and sort out of order. Store `base62`/`base58` text in a column with a binary
+or `C` collation (`utf8mb4_bin` in MySQL, `COLLATE "C"` in PostgreSQL), or store the
+integer. For a case-insensitive text column, use `base32` or `base36`: they are one case
+only, so case folding cannot change their order or make two IDs equal.
 
 ## Decoding
 
@@ -118,4 +122,12 @@ The CLI (`snowflakekit`, or `python -m snowflakekit`) wraps the same codecs.
 ```bash
 snowflakekit encode 310931223683792896 --codec base62 --width auto   # 0My4EYZEdtI
 snowflakekit decode 0My4EYZEdtI --codec base62                      # 310931223683792896
+
+# --width auto pads to the width of a 64-bit ID; pass --bits for wider layouts
+snowflakekit encode 1237940039285380274899124224 --codec base62 --width auto --bits 96
+
+# inspect decodes encoded IDs too, with the layout that issued them
+snowflakekit inspect 0My4EYZEdtI --codec base62 --preset twitter
+snowflakekit inspect 0My4EYZEdtI --codec base62 --preset default
+snowflakekit inspect 0My4EYZEdtI --codec base62 --from-env          # SNOWFLAKEKIT_* variables
 ```

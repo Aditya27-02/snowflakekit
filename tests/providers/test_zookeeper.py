@@ -632,3 +632,164 @@ def test_generator_on_real_zookeeper(
     with SnowflakeGenerator(config, worker_ids=provider) as gen:
         ids = gen.next_ids(1_000)
     assert len(set(ids)) == 1_000
+
+
+# -- review fixes (S5.14) -------------------------------------------------------
+
+FOUR_WORKERS = {"node_bits": 0, "worker_bits": 2, "node_id": 0, "worker_id": 0}
+
+
+def _lossy_create(client: FakeKazooClient) -> Callable[[], None]:
+    """Make ephemeral creates apply on the server but lose the reply."""
+    orig = client.create
+
+    def lossy(*args: object, **kwargs: object) -> object:
+        if kwargs.get("ephemeral"):
+            orig(*args, **kwargs)  # type: ignore[arg-type]
+            raise ConnectionLoss()
+        return orig(*args, **kwargs)  # type: ignore[arg-type]
+
+    client.create = lossy  # type: ignore[method-assign]
+
+    def restore() -> None:
+        client.create = orig  # type: ignore[method-assign]
+
+    return restore
+
+
+def test_lost_create_reply_does_not_leak_slots(server: FakeZooKeeper) -> None:
+    config = SnowflakeConfig(**FOUR_WORKERS)  # type: ignore[arg-type]
+    client = started(server)
+    provider = ZooKeeperProvider(client, target="worker")  # type: ignore[arg-type]
+    restore = _lossy_create(client)
+    with pytest.raises(ProviderError):
+        provider.acquire(config)
+    orphans = client.get_children(provider._workers)
+    assert len(orphans) == 1
+    # Lossy again: the orphan is reused, so no second create is attempted.
+    lease = provider.acquire(config)
+    restore()
+    assert client.get_children(provider._workers) == orphans
+    assert str(lease.worker_id) == orphans[0]
+    provider.renew(lease, TS)
+    others = [provider.acquire(config) for _ in range(3)]
+    assert len({lease.worker_id, *(o.worker_id for o in others)}) == 4
+    with pytest.raises(NoWorkerIdAvailableError):
+        provider.acquire(config)
+
+
+def test_orphan_outside_capacity_is_deleted(
+    server: FakeZooKeeper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from snowflakekit.providers import zookeeper as zk_mod
+
+    client = started(server)
+    provider = ZooKeeperProvider(client, target="worker")  # type: ignore[arg-type]
+    monkeypatch.setattr(zk_mod.random, "randrange", lambda n: n - 1)
+    restore = _lossy_create(client)
+    with pytest.raises(ProviderError):
+        provider.acquire(SnowflakeConfig(**FOUR_WORKERS))  # type: ignore[arg-type]
+    restore()
+    assert client.get_children(provider._workers) == ["3"]
+    two = SnowflakeConfig(node_bits=0, worker_bits=1, node_id=0, worker_id=0)
+    lease = provider.acquire(two)
+    assert lease.worker_id == 1
+    assert client.get_children(provider._workers) == ["1"]
+
+
+def test_orphan_reclaim_never_touches_live_leases(server: FakeZooKeeper) -> None:
+    config = SnowflakeConfig(**FOUR_WORKERS)  # type: ignore[arg-type]
+    client = started(server)
+    provider = ZooKeeperProvider(client, target="worker")  # type: ignore[arg-type]
+    first = provider.acquire(config)
+    second = provider.acquire(config)
+    assert first.worker_id != second.worker_id
+    assert client.exists(path_of(first)) is not None
+    provider.renew(first, TS)
+    provider.release(second, TS)
+    third = provider.acquire(config)
+    assert third.worker_id != first.worker_id
+    provider.renew(first, TS)
+
+
+def test_orphans_of_other_owners_or_sessions_are_left_alone(
+    server: FakeZooKeeper,
+) -> None:
+    config = SnowflakeConfig(**FOUR_WORKERS)  # type: ignore[arg-type]
+    rival_client = started(server)
+    rival = ZooKeeperProvider(rival_client, target="worker")  # type: ignore[arg-type]
+    held = rival.acquire(config)
+    client = started(server)
+    provider = ZooKeeperProvider(client, target="worker")  # type: ignore[arg-type]
+    for _ in range(3):
+        provider.acquire(config)
+    with pytest.raises(NoWorkerIdAvailableError):
+        provider.acquire(config)
+    rival.renew(held, TS)
+
+
+def test_release_deletes_znode_created_after_a_lost_event(
+    server: FakeZooKeeper,
+) -> None:
+    # The LOST event bumps the epoch, but the znode was created in the
+    # session the client runs now: release must still delete it.
+    from kazoo.protocol.states import KazooState
+
+    client = started(server)
+    provider = ZooKeeperProvider(client)  # type: ignore[arg-type]
+    lease = provider.acquire(SnowflakeConfig(**SMALL))  # type: ignore[arg-type]
+    provider._on_state(KazooState.LOST)
+    provider._on_state(KazooState.CONNECTED)
+    provider.release(lease, TS)
+    assert client.exists(path_of(lease)) is None
+
+
+def test_lease_ttl_is_capped_by_max_session_timeout(
+    server: FakeZooKeeper, fake_clock: FakeClock
+) -> None:
+    config = SnowflakeConfig(**SMALL)  # type: ignore[arg-type]
+    with pytest.warns(InsecureWorkerIdWarning, match="maxSessionTimeout"):
+        provider = ZooKeeperProvider(started(server, timeout=120.0), clock=fake_clock)  # type: ignore[arg-type]
+    before = fake_clock.monotonic()
+    lease = provider.acquire(config)
+    assert lease.ttl_s == 40.0
+    assert lease.expires_at == pytest.approx(before + 40.0)
+    assert provider.renew(lease, TS).ttl_s == 40.0
+
+    with pytest.warns(InsecureWorkerIdWarning, match="max_session_timeout_s"):
+        tight = ZooKeeperProvider(
+            started(server, timeout=30.0),  # type: ignore[arg-type]
+            clock=fake_clock,
+            max_session_timeout_s=20.0,
+        )
+    assert tight.acquire(config).ttl_s == 20.0
+
+
+def test_raised_max_session_timeout_silences_warning(
+    server: FakeZooKeeper, fake_clock: FakeClock
+) -> None:
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        provider = ZooKeeperProvider(
+            started(server, timeout=60.0),  # type: ignore[arg-type]
+            clock=fake_clock,
+            max_session_timeout_s=90.0,
+        )
+    assert provider.acquire(SnowflakeConfig(**SMALL)).ttl_s == 60.0  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", [0, -1.0, float("nan"), float("inf"), True, "40"])
+def test_invalid_max_session_timeout(server: FakeZooKeeper, bad: object) -> None:
+    with pytest.raises(ConfigError) as info:
+        ZooKeeperProvider(started(server), max_session_timeout_s=bad)  # type: ignore[arg-type]
+    assert info.value.field == "max_session_timeout_s"
+
+
+def test_read_only_client_is_rejected(server: FakeZooKeeper) -> None:
+    client = started(server)
+    client.read_only = True  # type: ignore[attr-defined]
+    with pytest.raises(ConfigError) as info:
+        ZooKeeperProvider(client)  # type: ignore[arg-type]
+    assert info.value.field == "client"

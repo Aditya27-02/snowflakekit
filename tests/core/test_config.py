@@ -143,3 +143,12 @@ def test_end_of_life_clamped_beyond_year_9999(name: str) -> None:
     cfg = get_preset(name)
     assert cfg.end_of_life == datetime.max.replace(tzinfo=UTC)
     assert cfg.describe().end_of_life == cfg.end_of_life
+
+
+def test_order_list_becomes_tuple() -> None:
+    order = ["time", "node", "worker", "sequence"]
+    cfg = SnowflakeConfig(order=order)  # type: ignore[arg-type]
+    assert cfg.order == ("time", "node", "worker", "sequence")
+    assert isinstance(cfg.order, tuple)
+    assert cfg == SnowflakeConfig()
+    assert hash(cfg) == hash(SnowflakeConfig())

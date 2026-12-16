@@ -23,13 +23,15 @@ from snowflakekit.errors import (
     MissingExtraError,
     ProviderError,
 )
+from snowflakekit.presets import bits96
 from snowflakekit.providers.base import Lease, SlotTarget, slot_capacity
 from snowflakekit.providers.postgres import POSTGRES, PostgresProvider
-from snowflakekit.providers.sql import SqlLeaseProvider
+from snowflakekit.providers.sql import _SLOT_LIMIT, SqlLeaseProvider
 from snowflakekit.testing import FakeClock, provider_conformance
 from tests.fakes.recording_dbapi import RecordingDB, Result
 
 TABLE = "snowflakekit_workers"
+BEGIN = "BEGIN ISOLATION LEVEL READ COMMITTED"
 # Values that must only ever travel as bound parameters.
 HOSTILE_NS = "ns'); DROP TABLE x; --%s"
 HOSTILE_OWNER = "own'er%%; DELETE FROM y"
@@ -63,7 +65,7 @@ def test_dialect_fields() -> None:
     assert POSTGRES.timestamp_type.lower() == "timestamptz"
     assert POSTGRES.now == "now()"
     assert POSTGRES.expires == "now() + {ttl} * interval '1 second'"
-    assert POSTGRES.begin == "BEGIN"
+    assert POSTGRES.begin == BEGIN
     assert POSTGRES.insert_prefix == "INSERT INTO"
     assert POSTGRES.insert_suffix == " ON CONFLICT DO NOTHING"
 
@@ -139,9 +141,9 @@ def test_acquire_on_empty_table(config: SnowflakeConfig) -> None:
     assert lease.last_timestamp_ms is None
     assert db.statements() == [
         (sql.create_table, ()),
-        ("BEGIN", ()),
+        (BEGIN, ()),
         (sql.select_slots, ("default", 8)),
-        ("BEGIN", ()),
+        (BEGIN, ()),
         (sql.insert, ("default", 0, "me", 12.5)),
     ]
     # Table creation runs alone; each operation is BEGIN ... commit on a
@@ -168,9 +170,9 @@ def test_acquire_takes_over_a_free_row(config: SnowflakeConfig) -> None:
 
     assert lease.last_timestamp_ms == 1_700_000_000_123
     assert db.statements() == [
-        ("BEGIN", ()),
+        (BEGIN, ()),
         (sql.select_slots, ("default", 8)),
-        ("BEGIN", ()),
+        (BEGIN, ()),
         (sql.take_over, ("me", 30.0, "default", 1)),
         (sql.read_last_ts, ("default", 1, "me")),
     ]
@@ -208,9 +210,9 @@ def test_renew_and_release_parameter_order(config: SnowflakeConfig) -> None:
     p.renew(lease, 1_000)
     p.release(lease, 2_000)
     assert db.statements() == [
-        ("BEGIN", ()),
+        (BEGIN, ()),
         (sql.renew, (7.0, 1_000, 1_000, "default", 0, "me")),
-        ("BEGIN", ()),
+        (BEGIN, ()),
         (sql.release, (2_000, 2_000, "default", 0, "me")),
     ]
 
@@ -255,10 +257,22 @@ def test_values_are_bound_never_interpolated(config: SnowflakeConfig) -> None:
         for value in (HOSTILE_NS, HOSTILE_OWNER, "3.25", "1234567", "7654321"):
             assert value not in e.sql
         # The only identifier interpolated is the validated table name.
-        if e.sql != "BEGIN":
+        if e.sql != BEGIN:
             assert TABLE in e.sql
     assert any(HOSTILE_NS in e.params for e in executed)
     assert any(HOSTILE_OWNER in e.params for e in executed)
+
+
+def test_select_slots_bound_fits_the_integer_slot_column() -> None:
+    # bits96 with target="combined" has 2**32 slots; the bound of
+    # ``slot < %s`` must fit the INTEGER column or the driver rejects it.
+    cfg = bits96()
+    assert slot_capacity(cfg, "combined") == 2**32
+    db = RecordingDB()
+    provider(db, owner="me", create_table=False).acquire(cfg)
+    selects = [e.params for e in db.executed() if e.sql.startswith("SELECT slot")]
+    assert selects == [("default", _SLOT_LIMIT)]
+    assert _SLOT_LIMIT == 2**31 - 1
 
 
 # -- PostgresProvider factory ---------------------------------------------------

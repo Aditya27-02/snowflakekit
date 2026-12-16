@@ -341,11 +341,81 @@ def test_invalid_arguments(
     assert info.value.field == field
 
 
-def test_missing_extra(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(sys.modules, "redis", None)
+def test_missing_extra(client: redis.Redis, monkeypatch: pytest.MonkeyPatch) -> None:
+    import snowflakekit.providers as providers
+
+    for name in [m for m in sys.modules if m == "redis" or m.startswith("redis.")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, "redis", None)  # type: ignore[arg-type]
     monkeypatch.delitem(sys.modules, "snowflakekit.providers.redis")
-    with pytest.raises(MissingExtraError, match=r"snowflakekit\[redis\]"):
-        importlib.import_module("snowflakekit.providers.redis")
+    monkeypatch.delitem(vars(providers), "RedisProvider", raising=False)
+    monkeypatch.delitem(vars(providers), "AsyncRedisProvider", raising=False)
+    module = importlib.import_module("snowflakekit.providers.redis")
+    assert hasattr(providers, "RedisProvider")
+    for cls in (module.RedisProvider, module.AsyncRedisProvider):
+        with pytest.raises(MissingExtraError, match=r"snowflakekit\[redis\]"):
+            cls(client)
+
+
+# -- bounded acquire scan ------------------------------------------------------
+
+
+def _fill_but(client: redis.Redis, capacity: int, free: int) -> None:
+    pipe = client.pipeline(transaction=False)
+    for slot in range(capacity):
+        if slot != free:
+            pipe.set(slot_key(slot), b"someone-else", px=60_000)
+    pipe.execute()
+
+
+def _count_calls(provider: RedisProvider | AsyncRedisProvider) -> list[int]:
+    calls: list[int] = []
+    script = provider._acquire_script
+
+    def counting(*args: object, **kwargs: object) -> object:
+        calls.append(1)
+        return script(*args, **kwargs)
+
+    provider._acquire_script = counting  # type: ignore[assignment]
+    return calls
+
+
+def test_nearly_full_sonyflake_table_finds_free_slot(
+    client: redis.Redis, fake_clock: FakeClock
+) -> None:
+    from snowflakekit.presets import sonyflake
+    from snowflakekit.providers import redis as redis_mod
+
+    config = sonyflake()
+    capacity = slot_capacity(config, "combined")
+    assert capacity == 2**16
+    free = 40_000
+    _fill_but(client, capacity, free)
+    provider = RedisProvider(client, clock=fake_clock)
+    calls = _count_calls(provider)
+    lease = provider.acquire(config)
+    assert lease.token.slot == free  # type: ignore[attr-defined]
+    assert 1 < len(calls) <= capacity // redis_mod._PROBES_PER_CALL + 1
+    with pytest.raises(NoWorkerIdAvailableError):
+        provider.acquire(config)
+    assert len(calls) <= 2 * (capacity // redis_mod._PROBES_PER_CALL + 1) + 1
+
+
+async def test_async_nearly_full_table_finds_free_slot(
+    client: redis.Redis, aclient: redis.asyncio.Redis, fake_clock: FakeClock
+) -> None:
+    config = SnowflakeConfig(
+        node_bits=6, worker_bits=6, sequence_bits=10, node_id=0, worker_id=0
+    )
+    capacity = slot_capacity(config, "combined")
+    _fill_but(client, capacity, 7)
+    provider = AsyncRedisProvider(aclient, clock=fake_clock)
+    calls = _count_calls(provider)
+    lease = await provider.acquire(config)
+    assert lease.token.slot == 7  # type: ignore[attr-defined]
+    assert len(calls) >= 1
+    with pytest.raises(NoWorkerIdAvailableError):
+        await provider.acquire(config)
 
 
 # -- integration (real Redis) --------------------------------------------------

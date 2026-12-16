@@ -172,6 +172,9 @@ def test_exception_attributes() -> None:
     back = ClockMovedBackwardsError(25, limit_ms=10)
     assert (back.behind_ms, back.limit_ms) == (25, 10)
     assert "25" in str(back)
+    assert back.handover is False
+    custom = ClockMovedBackwardsError(5, limit_ms=1, handover=True, message="m")
+    assert (str(custom), custom.handover, custom.behind_ms) == ("m", True, 5)
 
     missing = MissingExtraError("redis", "redis")
     assert "pip install 'snowflakekit[redis]'" in str(missing)

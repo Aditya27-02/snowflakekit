@@ -1026,6 +1026,24 @@ Each finding gets a failing test first, then the fix. The owner may waive findin
 - **Checklist:** version `1.0.0`; CHANGELOG dated; full CI green incl. 3.14t and the integration job; coverage ≥ 95 %; `make check` (twine check) clean; a fresh venv `pip install dist/*.whl` and the README quickstart run; `pip install 'snowflakekit[all]'` imports every provider; every review finding is closed or waived. Then the hand-off asks the owner to merge `feat/v1` → `main` and push tag `v1.0.0`. The agent does neither.
 - **Owner actions after the release (draft text only, posted by the owner):** GitHub About text and topics from PLAN.local.md §8, now including `zookeeper` and `mysql`.
 
+#### Notes from Batch 5 (S5.20 integration)
+- Found and fixed: host suspend could outlive a lease (monotonic clock stopped while the
+  backend's kept running) -> `CLOCK_BOOTTIME` / macOS `CLOCK_MONOTONIC` plus a wall-clock fence;
+  a provider deadline on another clock could push the fence out -> clamped; `SlotProvider` had no
+  TTL and trusted a dead holder's stored timestamp -> 30 s lease, lock-file check, `held` marker;
+  `CompositeProvider` dropped `lease_fenced`; the async heartbeat stayed dead in a second
+  `asyncio.run` until the first fence -> generator rebinds it on a loop change; asyncpg leaked a
+  claimed slot on cancel after `COMMIT` and reused a pool across fork; int4 overflow for
+  `bits96`/`combined` on Postgres; MySQL silent truncation and case-insensitive namespaces;
+  Redis acquire looped over every slot in one script; ZK leaked a slot on a lost `create` reply
+  and assumed a 40 s server max; `MissingExtraError` timing unified (construction); instagram
+  epoch, Sonyflake v1 epoch, `parse(epoch_ms=)`, CLI `inspect --preset default`.
+- Open owner decisions: Sonyflake default epoch (v2 2025-01-01 vs v1 2014-09-01);
+  `clock_backwards="raise"` refusing any handover floor ahead of the local clock (keep, or always
+  wait); `SlotProvider` default `ttl_s` 30 s vs a lower value given the deleted-lock-file window;
+  macOS suspend-safe clock chosen from docs, untested on a Mac; ZK `SUSPENDED` fencing tested
+  with a fake only; version bump and CHANGELOG date at release.
+
 ---
 
 ## J. Batch 6 — Benchmarks (after all features land)

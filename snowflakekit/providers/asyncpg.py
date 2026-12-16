@@ -15,9 +15,19 @@ Differences from the DB-API engine:
   parameter; only the validated table name is interpolated.
 - asyncpg reports affected rows in the command status (``"UPDATE 1"``,
   ``"INSERT 0 1"``), which replaces ``cursor.rowcount``.
-- Each operation is one short transaction (``conn.transaction()``) on a
+- Each operation is one short ``READ COMMITTED`` transaction on a
   connection that is either opened from ``dsn`` and closed afterwards, or
   borrowed from ``pool`` and given back.
+- If an ``acquire`` is cancelled while a claim is in flight (for example
+  while its ``COMMIT`` is on the wire, or while the connection closes after
+  it), the claim may have committed with no lease to show for it. The
+  provider then frees that row in a shielded, best-effort transaction
+  (compare-owner, so it never touches a row someone else holds) and
+  re-raises :class:`asyncio.CancelledError`; otherwise the slot would stay
+  held until its TTL ran out.
+- A pool cannot cross ``fork()``: its sockets belong to the parent. A
+  provider built on a pool refuses to run in a forked child; build a new
+  pool there, or use ``dsn``.
 
 The database clock decides expiry (``now()``); the local
 :attr:`~snowflakekit.providers.base.Lease.expires_at` is ``clock.monotonic()``
@@ -27,8 +37,11 @@ is constructed, so this module imports without it.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import dataclasses
 import math
+import os
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -45,7 +58,7 @@ from ..errors import (
 from ..runtime.clock import SystemClock
 from .base import Lease, SlotTarget, slot_capacity, split_slot
 from .postgres import POSTGRES
-from .sql import _ACQUIRE_ROUNDS, _default_owner, _SqlToken
+from .sql import _ACQUIRE_ROUNDS, _SLOT_LIMIT, _default_owner, _SqlToken
 
 if TYPE_CHECKING:
     from ..core.config import SnowflakeConfig
@@ -62,6 +75,9 @@ _T = TypeVar("_T")
 _TARGETS = ("worker", "node", "combined")
 _PERCENT = re.compile(r"%(.?)", re.DOTALL)
 _STATUS_COUNT = re.compile(r"(\d+)\s*$")
+# Pinned for the same reason as the POSTGRES dialect's BEGIN: a stricter
+# server default would turn a lost claim race into a serialization error.
+_ISOLATION = "read_committed"
 
 
 class AsyncpgConnection(Protocol):
@@ -79,7 +95,9 @@ class AsyncpgConnection(Protocol):
         """Run a query; return the first row or None."""
         ...
 
-    def transaction(self) -> AbstractAsyncContextManager[object]:
+    def transaction(
+        self, *, isolation: str | None = ...
+    ) -> AbstractAsyncContextManager[object]:
         """Return a transaction context manager."""
         ...
 
@@ -141,6 +159,7 @@ class _Statements:
     insert: str
     renew: str
     release: str
+    abandon: str
 
 
 class AsyncPostgresProvider:
@@ -149,7 +168,8 @@ class AsyncPostgresProvider:
     Give exactly one of ``dsn`` (each operation opens a connection with
     ``asyncpg.connect(dsn)`` and closes it) or ``pool`` (an ``asyncpg.Pool``;
     each operation borrows a connection). A pool belongs to the event loop
-    that created it, so use the provider from that loop.
+    that created it, so use the provider from that loop, and it cannot be
+    used in a forked child.
 
     Args:
         dsn: libpq connection URL or DSN.
@@ -221,6 +241,7 @@ class AsyncPostgresProvider:
         self.owner = owner
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._need_table = create_table
+        self._pid = os.getpid()
 
     def __repr__(self) -> str:
         return (
@@ -245,7 +266,7 @@ class AsyncPostgresProvider:
             NoWorkerIdAvailableError: Every slot is held.
             ProviderError: The database failed.
         """
-        capacity = slot_capacity(config, self.target)
+        capacity = min(slot_capacity(config, self.target), _SLOT_LIMIT)
         owner = self.owner if self.owner is not None else _default_owner()
         ns = self.namespace
         for _ in range(_ACQUIRE_ROUNDS):
@@ -259,13 +280,17 @@ class AsyncPostgresProvider:
                 break
             for slot in free:
                 before = self._clock.monotonic()
-                won, last_ts = await self._run(self._take_over(owner, slot))
+                won, last_ts = await self._claim(
+                    self._take_over(owner, slot), slot, owner
+                )
                 if won:
                     return self._lease(config, slot, owner, before, last_ts)
             for slot in (s for s in range(capacity) if s not in used):
                 before = self._clock.monotonic()
                 args = (ns, slot, owner, self.ttl_s)
-                status = await self._run(self._execute(self._sql.insert, args))
+                status = await self._claim(
+                    self._execute(self._sql.insert, args), slot, owner
+                )
                 if _rowcount(status) == 1:
                     return self._lease(config, slot, owner, before, None)
         raise NoWorkerIdAvailableError(
@@ -373,6 +398,24 @@ class AsyncPostgresProvider:
 
         return op
 
+    async def _claim(
+        self, op: Callable[[AsyncpgConnection], Awaitable[_T]], slot: int, owner: str
+    ) -> _T:
+        """Run a claim; if cancelled, free the row it may have committed."""
+        try:
+            return await self._run(op)
+        except asyncio.CancelledError:
+            # The COMMIT may have reached the server (cancelled while its
+            # reply was in flight, or while closing the connection after
+            # it). Nobody would hold that lease, so free the row now rather
+            # than leave it held until the TTL. Compare-owner: a row that was
+            # never claimed, or that someone else holds, is left alone.
+            args = (self.namespace, slot, owner)
+            abandon = self._transaction(self._execute(self._sql.abandon, args))
+            with contextlib.suppress(Exception):
+                await asyncio.shield(abandon)
+            raise
+
     async def _ensure_table(self) -> None:
         if not self._need_table:
             return
@@ -393,9 +436,17 @@ class AsyncPostgresProvider:
         self, op: Callable[[AsyncpgConnection], Awaitable[_T]]
     ) -> _T:
         """Run ``op`` in one transaction; driver errors become ``ProviderError``."""
+        if self.pool is not None and os.getpid() != self._pid:
+            raise ProviderError(
+                "postgres (asyncpg): pool inherited across fork; create a new "
+                "pool in the child or pass dsn"
+            )
         try:
             if self.pool is not None:
-                async with self.pool.acquire() as conn, conn.transaction():
+                async with (
+                    self.pool.acquire() as conn,
+                    conn.transaction(isolation=_ISOLATION),
+                ):
                     return await op(conn)
             return await self._on_own_connection(op)
         except SnowflakeError:
@@ -409,7 +460,7 @@ class AsyncPostgresProvider:
         assert self.dsn is not None
         conn = await self._connect(self.dsn)
         try:
-            async with conn.transaction():
+            async with conn.transaction(isolation=_ISOLATION):
                 result = await op(conn)
         except BaseException:
             # Failed or cancelled: drop the connection without awaiting.

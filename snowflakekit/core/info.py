@@ -89,6 +89,7 @@ def parse(
     *,
     preset: str | None = None,
     config: SnowflakeConfig | None = None,
+    epoch_ms: int | None = None,
 ) -> SnowflakeInfo:
     """Decode an ID; exactly one of ``preset`` or ``config`` is required.
 
@@ -96,12 +97,17 @@ def parse(
         value: The ID as an int or a decimal string.
         preset: Name of a preset layout.
         config: An explicit config.
+        epoch_ms: Epoch for ``preset``, overriding its default. Required for
+            presets without a default epoch (``bits32``).
 
     Returns:
         The decoded fields.
 
     Raises:
-        TypeError: Neither or both of ``preset`` and ``config`` were given.
+        TypeError: Neither or both of ``preset`` and ``config`` were given, or
+            ``epoch_ms`` was given with ``config``.
+        ConfigError: ``preset`` has no default epoch and ``epoch_ms`` was not
+            given (``field="epoch_ms"``).
         DecodeError: ``value`` is not a non-negative integer that fits the layout.
     """
     if (preset is None) == (config is None):
@@ -112,7 +118,9 @@ def parse(
         raise TypeError("pass only one of preset= or config=, not both")
     if config is None:
         assert preset is not None
-        config = get_preset(preset)
+        config = _preset_config(preset, epoch_ms)
+    elif epoch_ms is not None:
+        raise TypeError("epoch_ms= applies only with preset=; set it on the config")
     if isinstance(value, str):
         if not (value.isascii() and value.isdigit()):
             raise DecodeError(f"{value!r} is not a decimal ID string")
@@ -120,6 +128,18 @@ def parse(
     else:
         number = value
     return parse_with(config, number)
+
+
+def _preset_config(preset: str, epoch_ms: int | None) -> SnowflakeConfig:
+    if epoch_ms is not None:
+        return get_preset(preset, epoch_ms=epoch_ms)
+    try:
+        return get_preset(preset)
+    except TypeError:
+        raise ConfigError(
+            f"preset {preset!r} has no default epoch; pass epoch_ms=",
+            field="epoch_ms",
+        ) from None
 
 
 def compose(
@@ -140,9 +160,14 @@ def compose(
         sequence: Sequence number.
 
     Raises:
-        ConfigError: The time is before the epoch or beyond the time bits, or
-            an ID field is out of range.
+        ConfigError: ``timestamp_ms`` is not an int, the time is before the
+            epoch or beyond the time bits, or an ID field is out of range.
     """
+    if isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, int):
+        raise ConfigError(
+            f"timestamp_ms must be an int, got {timestamp_ms!r}",
+            field="timestamp_ms",
+        )
     layout = config.layout
     elapsed = timestamp_ms - config.epoch_ms
     if elapsed < 0:

@@ -12,16 +12,27 @@ The largest timestamp ever issued under a slot lives in the persistent znode
 each write is a versioned ``set`` (compare-and-set) that retries on
 ``BadVersionError`` and never lowers the stored value.
 
-Deadlines: ``ttl_s`` is the client's session timeout and ``expires_at`` is
-``clock.monotonic()`` read before the request plus ``ttl_s``. A request that
-succeeds after that reading proves the server heard from the session no
-earlier than the reading, so the server cannot expire the session (and free
-the slot) before the local deadline. kazoo does not expose the *negotiated*
-timeout, so the timeout the client asked for is used. The server clamps it to
+Deadlines: ``ttl_s`` is ``min(client session timeout, max_session_timeout_s)``
+and ``expires_at`` is ``clock.monotonic()`` read before the request plus
+``ttl_s``. A request that succeeds after that reading proves the server heard
+from the session no earlier than the reading, so the server cannot expire the
+session (and free the slot) before the local deadline. kazoo does not expose
+the *negotiated* timeout. The server clamps the requested one to
 ``minSessionTimeout``..``maxSessionTimeout`` (by default
-``2 * tickTime``..``20 * tickTime``, 4 s..40 s); a client timeout above 40 s
-gets an :class:`~snowflakekit.errors.InsecureWorkerIdWarning`, because the
-real session may be shorter than the local deadline.
+``2 * tickTime``..``20 * tickTime``, 4 s..40 s), so the requested timeout is
+capped by ``max_session_timeout_s`` (default 40 s, the server's default
+maximum). Set it to the server's ``maxSessionTimeout`` when that differs. A
+client timeout above ``max_session_timeout_s`` gets an
+:class:`~snowflakekit.errors.InsecureWorkerIdWarning`.
+
+Lost replies: when a ``create`` fails with an unknown outcome (connection
+loss, timeout), the server may still have created the znode in this session,
+which would hold the slot until the session ends. The next ``acquire``
+checks those paths first and reuses (or deletes) any znode this provider
+owns in the current session but never handed out.
+
+Read-only clients (``KazooClient(read_only=True)``) are rejected: a
+read-only server cannot create the ephemeral znodes.
 
 The time deadline is therefore not the only fence. The provider defines
 :meth:`ZooKeeperProvider.lease_fenced`, which
@@ -51,6 +62,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import math
 import os
 import random
 import re
@@ -75,6 +87,7 @@ from .base import Lease, SlotTarget, slot_capacity, split_slot
 
 if TYPE_CHECKING:
     from kazoo.client import KazooClient
+    from kazoo.protocol.states import ZnodeStat
 
     from ..core.config import SnowflakeConfig
     from ..runtime.clock import Clock
@@ -126,10 +139,14 @@ class ZooKeeperProvider:
         namespace: Separates independent ID spaces under ``root``.
         target: Which IDs the slot maps to.
         clock: Clock for local deadlines (default ``SystemClock()``).
+        max_session_timeout_s: The server's ``maxSessionTimeout`` in seconds.
+            Lease deadlines use ``min(client timeout, this)``, since the
+            server never grants a longer session.
 
     Raises:
         MissingExtraError: kazoo is not installed.
-        ConfigError: ``root``, ``namespace`` or ``target`` is invalid.
+        ConfigError: ``root``, ``namespace``, ``target`` or
+            ``max_session_timeout_s`` is invalid, or ``client`` is read-only.
     """
 
     def __init__(
@@ -140,8 +157,26 @@ class ZooKeeperProvider:
         namespace: str = "default",
         target: SlotTarget = "combined",
         clock: Clock | None = None,
+        max_session_timeout_s: float = _DEFAULT_MAX_SESSION_TIMEOUT_S,
     ) -> None:
         exceptions, timeout_error, states = _import_kazoo()
+        if getattr(client, "read_only", False) is True:
+            raise ConfigError(
+                "a read-only KazooClient cannot hold worker-ID leases; "
+                "create it with read_only=False",
+                field="client",
+            )
+        if (
+            isinstance(max_session_timeout_s, bool)
+            or not isinstance(max_session_timeout_s, int | float)
+            or not math.isfinite(max_session_timeout_s)
+            or max_session_timeout_s <= 0
+        ):
+            raise ConfigError(
+                "max_session_timeout_s must be a finite number > 0, "
+                f"got {max_session_timeout_s!r}",
+                field="max_session_timeout_s",
+            )
         if not isinstance(root, str) or not _ROOT_RE.match(root):
             raise ConfigError(
                 f"root must be an absolute znode path like '/snowflakekit', "
@@ -173,22 +208,30 @@ class ZooKeeperProvider:
         self._workers = f"{root}/{namespace}/workers"
         self._last_ts = f"{root}/{namespace}/last_ts"
         self._owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4()}"
+        self.max_session_timeout_s = float(max_session_timeout_s)
         self._lock = threading.Lock()
+        # Serialises acquire and guards _held and _unsure.
+        self._acquire_lock = threading.Lock()
+        # (path, session id) of every lease handed out and not yet released.
+        self._held: set[tuple[str, int]] = set()
+        # Paths whose ephemeral create had an unknown outcome.
+        self._unsure: set[str] = set()
         self._suspended = False
         self._lost_epoch = 0
         self._paths_ready = False
         timeout_ms = getattr(client, "_session_timeout", None)
         if (
             isinstance(timeout_ms, int | float)
-            and timeout_ms / 1000.0 > _DEFAULT_MAX_SESSION_TIMEOUT_S
+            and timeout_ms / 1000.0 > self.max_session_timeout_s
         ):
             warnings.warn(
-                f"ZooKeeper session timeout {timeout_ms / 1000.0:g} s is above the "
-                f"server's default maxSessionTimeout "
-                f"({_DEFAULT_MAX_SESSION_TIMEOUT_S:g} s); the server may negotiate "
-                "a shorter session than the local lease deadline. IDs still stop "
-                "when the connection is suspended, but keep the timeout <= 40 s "
-                "or raise maxSessionTimeout on the server",
+                f"ZooKeeper session timeout {timeout_ms / 1000.0:g} s is above "
+                f"max_session_timeout_s ({self.max_session_timeout_s:g} s, the "
+                "server's maxSessionTimeout); the server negotiates a shorter "
+                "session, so lease deadlines use "
+                f"{self.max_session_timeout_s:g} s. If the server's "
+                "maxSessionTimeout is lower still, pass it as "
+                "max_session_timeout_s",
                 InsecureWorkerIdWarning,
                 stacklevel=2,
             )
@@ -249,53 +292,99 @@ class ZooKeeperProvider:
         capacity = slot_capacity(config, self.target)
         ttl = self._ttl()
         before = self._clock.monotonic()
-        with self._errors("acquire"):
+        with self._acquire_lock, self._errors("acquire"):
             suspended, epoch = self._state()
             if suspended:
                 raise ProviderError("ZooKeeper connection is suspended")
-            self._require_session()
+            session = self._require_session()
             self._ensure_paths()
-            taken = self._taken_slots()
-            if len(taken) >= capacity:
-                raise NoWorkerIdAvailableError(self._full_message(capacity))
-            start = random.randrange(capacity)
-            for i in range(capacity):
-                slot = (start + i) % capacity
-                if slot in taken:
-                    continue
-                path = f"{self._workers}/{slot}"
-                try:
-                    _, stat = self._client.create(
-                        path,
-                        self._owner.encode(),
-                        ephemeral=True,
-                        include_data=True,
-                    )
-                except self._kz.NodeExistsError:
-                    continue
-                token = _ZkToken(
-                    path=path,
-                    slot=slot,
-                    session_id=int(stat.ephemeralOwner),
-                    lost_epoch=epoch,
-                    owner=self._owner,
+            claimed = self._reclaim_orphans(session, capacity)
+            if claimed is None:
+                claimed = self._create_free(capacity)
+            slot, stat = claimed
+            token = _ZkToken(
+                path=f"{self._workers}/{slot}",
+                slot=slot,
+                session_id=int(stat.ephemeralOwner),
+                lost_epoch=epoch,
+                owner=self._owner,
+            )
+            try:
+                last = self._read_last(slot)
+            except BaseException:
+                self._unsure.add(token.path)
+                with contextlib.suppress(*self._kz_errors):
+                    self._delete_owned(token)
+                    self._unsure.discard(token.path)
+                raise
+            self._held.add((token.path, token.session_id))
+            node_id, worker_id = split_slot(slot, config, self.target)
+            return Lease(
+                node_id=node_id,
+                worker_id=worker_id,
+                expires_at=before + ttl,
+                ttl_s=ttl,
+                last_timestamp_ms=last,
+                token=token,
+            )
+
+    def _create_free(self, capacity: int) -> tuple[int, ZnodeStat]:
+        """Create the ephemeral znode of a free slot, from a random start."""
+        taken = self._taken_slots()
+        if len(taken) >= capacity:
+            raise NoWorkerIdAvailableError(self._full_message(capacity))
+        start = random.randrange(capacity)
+        for i in range(capacity):
+            slot = (start + i) % capacity
+            if slot in taken:
+                continue
+            path = f"{self._workers}/{slot}"
+            try:
+                _, stat = self._client.create(
+                    path,
+                    self._owner.encode(),
+                    ephemeral=True,
+                    include_data=True,
                 )
-                try:
-                    last = self._read_last(slot)
-                except BaseException:
-                    with contextlib.suppress(*self._kz_errors):
-                        self._delete_owned(token)
-                    raise
-                node_id, worker_id = split_slot(slot, config, self.target)
-                return Lease(
-                    node_id=node_id,
-                    worker_id=worker_id,
-                    expires_at=before + ttl,
-                    ttl_s=ttl,
-                    last_timestamp_ms=last,
-                    token=token,
-                )
+            except self._kz.NodeExistsError:
+                continue
+            except BaseException:
+                # The server may have applied the create; check next time.
+                self._unsure.add(path)
+                raise
+            return slot, stat
         raise NoWorkerIdAvailableError(self._full_message(capacity))
+
+    def _reclaim_orphans(
+        self, session: int, capacity: int
+    ) -> tuple[int, ZnodeStat] | None:
+        """Reuse or delete znodes a lost create reply left in this session.
+
+        Only paths whose create had an unknown outcome are checked; a znode
+        counts as an orphan if this session owns it, it holds this
+        provider's owner token, and no live lease was handed out for it.
+        """
+        self._held = {held for held in self._held if held[1] == session}
+        reused: tuple[int, ZnodeStat] | None = None
+        owner = self._owner.encode()
+        for path in sorted(self._unsure):
+            if (path, session) not in self._held:
+                try:
+                    data, stat = self._client.get(path)
+                except self._kz.NoNodeError:
+                    pass
+                else:
+                    if int(stat.ephemeralOwner) == session and data == owner:
+                        slot = int(path.rsplit("/", 1)[1])
+                        if reused is None and slot < capacity:
+                            reused = (slot, stat)
+                        else:
+                            with contextlib.suppress(
+                                self._kz.NoNodeError, self._kz.BadVersionError
+                            ):
+                                self._client.delete(path, version=stat.version)
+            self._unsure.discard(path)
+        return reused
 
     def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:
         """Check the session still owns the slot and store the last timestamp.
@@ -347,12 +436,16 @@ class ZooKeeperProvider:
         """
         token = self._token(lease)
         with self._errors("release"):
-            suspended, epoch = self._state()
+            suspended, _ = self._state()
             if suspended:
                 raise ProviderError("ZooKeeper connection is suspended")
             self._store_last(token.slot, int(last_timestamp_ms))
-            if epoch == token.lost_epoch:
-                self._delete_owned(token)
+            # Always try: _delete_owned checks the session itself, and a
+            # LOST event racing the acquire can leave this session's znode
+            # under an older epoch.
+            self._delete_owned(token)
+        with self._acquire_lock:
+            self._held.discard((token.path, token.session_id))
 
     # -- internals ------------------------------------------------------------
 
@@ -376,7 +469,7 @@ class ZooKeeperProvider:
             raise ProviderError(
                 f"cannot read the client's session timeout (got {timeout_ms!r})"
             )
-        return float(timeout_ms) / 1000.0
+        return min(float(timeout_ms) / 1000.0, self.max_session_timeout_s)
 
     def _require_session(self) -> int:
         client_id = self._client.client_id

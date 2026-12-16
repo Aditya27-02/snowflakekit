@@ -49,6 +49,8 @@ print(gen.stats().lease_renew_failures)  # 1
 gen.close()
 ```
 
+**Host suspend.** The backend's clock keeps running while a laptop or VM is suspended, so the local deadline must too. `SystemClock` measures it on `CLOCK_BOOTTIME` on Linux and on `clock_gettime(CLOCK_MONOTONIC)` on macOS (both count suspended time; `time.monotonic()` does not), and falls back to `time.monotonic()` elsewhere (on Windows it already counts sleep). On top of that, the generator fences when the wall clock has moved past the fence distance since the last acquire or renewal, so a resume is caught even on a clock that stopped. A forward wall-clock jump only causes an early renewal.
+
 Provider-specific fences add to the time fence. The ZooKeeper provider fences the moment its connection is suspended or its session is lost, because the server may have negotiated a shorter session than the local deadline assumes.
 
 ## Handover and the last timestamp
@@ -154,7 +156,7 @@ def post_fork(server, worker):
     generator.start()
 ```
 
-`SlotProvider` survives restarts without extra state: a dead worker's lock file is free again the moment the process exits. Call `gen.close()` (or let the context manager do it) in the process that owns the lease. A forked child that closes an inherited lease-provider generator never releases the parent's lease.
+`SlotProvider` survives restarts without extra state: a dead worker's lock file is free again the moment the process exits. A worker killed before `release` leaves a `held` marker in the file, so the next holder starts after the current time (plus the `logical` lead) instead of trusting the last stored timestamp. Its lease has a 30 s local TTL (`ttl_s=`): the heartbeat renews every 10 s, checks that the lock file is still the one it locked and touches it. If the file was deleted, the generator stops issuing IDs at the next renewal. Keep the lock directory away from temp-file cleaners (`systemd-tmpfiles`, `tmpreaper`); `/run/user/<uid>`, the default via `$XDG_RUNTIME_DIR`, is wiped at logout. Call `gen.close()` (or let the context manager do it) in the process that owns the lease. A forked child that closes an inherited lease-provider generator never releases the parent's lease.
 
 ## Shutdown
 

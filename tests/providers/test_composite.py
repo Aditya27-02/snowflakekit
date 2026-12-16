@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from snowflakekit import SnowflakeConfig
@@ -16,6 +18,8 @@ from snowflakekit.providers.base import (
 from snowflakekit.providers.composite import CompositeProvider
 from snowflakekit.providers.env import EnvProvider
 from snowflakekit.providers.hostname import HostnameHashProvider
+from snowflakekit.providers.slots import SlotProvider
+from snowflakekit.runtime.lease import LeaseManager
 from snowflakekit.testing import FakeClock, MemoryRegistry
 
 CONFIG = SnowflakeConfig()
@@ -220,3 +224,100 @@ def test_as_provider_accepts_composite() -> None:
     provider, is_static = as_provider(comp, CONFIG)
     assert provider is comp
     assert is_static is False
+
+
+# -- S5.12 ---------------------------------------------------------------------
+
+
+class _Fencing:
+    """A sync provider with a ``lease_fenced`` hook (like ZooKeeper)."""
+
+    def __init__(self, inner: WorkerIdProvider) -> None:
+        self.inner = inner
+        self.fenced = False
+        self.seen: list[Lease] = []
+
+    def acquire(self, config: SnowflakeConfig) -> Lease:
+        return self.inner.acquire(config)
+
+    def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:
+        return self.inner.renew(lease, last_timestamp_ms)
+
+    def release(self, lease: Lease, last_timestamp_ms: int) -> None:
+        self.inner.release(lease, last_timestamp_ms)
+
+    def lease_fenced(self, lease: Lease) -> bool:
+        self.seen.append(lease)
+        return self.fenced
+
+
+@pytest.mark.parametrize("part", ["node", "worker"])
+def test_lease_fenced_forwards_parts(part: str) -> None:
+    clock = FakeClock()
+    reg = MemoryRegistry(clock)
+    fencing = _Fencing(reg.provider(target=part))  # type: ignore[arg-type]
+    other = StaticProvider(0, 0)
+    comp = (
+        CompositeProvider(node=fencing, worker=other)
+        if part == "node"
+        else CompositeProvider(node=other, worker=fencing)
+    )
+    m = LeaseManager(comp, CONFIG, clock, heartbeat=False)
+    lease = m.ensure()
+    assert comp.lease_fenced(lease) is False
+    assert m.peek() is lease
+    fencing.fenced = True
+    assert comp.lease_fenced(lease) is True
+    assert m.peek() is None
+    token = lease.token
+    assert fencing.seen[-1] is getattr(token, part)
+    m.close()
+
+
+def test_lease_fenced_without_hooks_is_false() -> None:
+    comp = CompositeProvider(node=StaticProvider(1, 0), worker=StaticProvider(0, 2))
+    assert comp.lease_fenced(comp.acquire(CONFIG)) is False
+
+
+@pytest.mark.parametrize("lost", ["node", "worker"])
+def test_renew_lost_part_releases_the_other(lost: str) -> None:
+    reg, comp, _ = _make()
+    lease = comp.acquire(CONFIG)
+    token = lease.token
+    reg.expire(getattr(token, lost))
+    with pytest.raises(LeaseLostError):
+        comp.renew(lease, 7)
+    survivor = "worker" if lost == "node" else "node"
+    assert reg.holder(0, target=survivor) is None  # type: ignore[arg-type]
+    assert reg.last_timestamp(0, target=survivor) == 7  # type: ignore[arg-type]
+
+
+def test_renew_transient_error_keeps_both_parts() -> None:
+    clock = FakeClock()
+    reg = MemoryRegistry(clock)
+    comp = CompositeProvider(
+        node=reg.provider(target="node", fail_renew=True),
+        worker=reg.provider(target="worker"),
+    )
+    lease = comp.acquire(CONFIG)
+    with pytest.raises(ProviderError):
+        comp.renew(lease, 0)
+    assert reg.holder(0, target="worker") is not None
+    assert reg.holder(0, target="node") is not None
+
+
+def test_repeated_node_loss_does_not_leak_worker_slots(tmp_path: Path) -> None:
+    clock = FakeClock()
+    reg = MemoryRegistry(clock)
+    worker = SlotProvider(tmp_path, max_slots=3, clock=clock)
+    m = LeaseManager(
+        CompositeProvider(node=reg.provider(target="node"), worker=worker),
+        CONFIG,
+        clock,
+        heartbeat=False,
+    )
+    for _ in range(6):
+        lease = m.ensure()
+        reg.expire(lease.token.node)  # type: ignore[attr-defined]
+        clock.advance(25_000)  # fence window -> renew -> LeaseLostError
+    m.close()

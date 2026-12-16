@@ -29,6 +29,7 @@ from snowflakekit.errors import (
     NoWorkerIdAvailableError,
     ProviderError,
 )
+from snowflakekit.presets import bits96
 from snowflakekit.providers.asyncpg import AsyncPostgresProvider, to_dollar_params
 from snowflakekit.providers.base import (
     Lease,
@@ -37,6 +38,7 @@ from snowflakekit.providers.base import (
     slot_capacity,
 )
 from snowflakekit.providers.postgres import POSTGRES
+from snowflakekit.providers.sql import _SLOT_LIMIT
 from snowflakekit.testing import FakeClock, aprovider_conformance
 
 TABLE = "snowflakekit_workers"
@@ -61,6 +63,7 @@ def kind(sql: str) -> str:
         "insert",
         "renew",
         "release",
+        "abandon",
     ):
         if sql == to_dollar_params(getattr(SQL, name)):
             return name
@@ -138,8 +141,8 @@ class FakeConn:
         return reply
 
     @asynccontextmanager
-    async def transaction(self) -> AsyncIterator[None]:
-        self.db.log.append(("begin", None))
+    async def transaction(self, *, isolation: str | None = None) -> AsyncIterator[None]:
+        self.db.log.append(("begin", isolation))
         self.in_tx = True
         try:
             yield
@@ -528,6 +531,137 @@ async def test_pool_error_raises_provider_error(
     with pytest.raises(ProviderError):
         await p.acquire(config)
     assert pool.borrowed == pool.returned
+
+
+async def test_transactions_pin_read_committed(
+    db: FakeDB, config: SnowflakeConfig
+) -> None:
+    p = make(db)
+    lease = await p.acquire(config)
+    await p.renew(lease, 1)
+    await p.release(lease, 1)
+    pool = FakePool(db)
+    await AsyncPostgresProvider(pool=pool).acquire(config)
+    begins = [arg for event, arg in db.log if event == "begin"]
+    assert len(begins) == 8
+    assert set(begins) == {"read_committed"}
+
+
+async def test_select_slots_bound_fits_the_integer_slot_column(db: FakeDB) -> None:
+    # bits96 + target="combined" has 2**32 slots; asyncpg encodes the bound of
+    # ``slot < $2`` as int4 and raises OverflowError for 2**32.
+    cfg = bits96()
+    assert slot_capacity(cfg, "combined") == 2**32
+    await make(db, create_table=False).acquire(cfg)
+    selects = [args for sql, args in db.calls() if kind(sql) == "select_slots"]
+    assert selects == [("default", _SLOT_LIMIT)]
+    assert _SLOT_LIMIT <= 2**31 - 1
+
+
+class HangingCommitConn(FakeConn):
+    """COMMIT of a transaction that inserted a row never answers."""
+
+    reached = asyncio.Event()
+
+    @asynccontextmanager
+    async def transaction(self, *, isolation: str | None = None) -> AsyncIterator[None]:
+        async with super().transaction(isolation=isolation):
+            yield
+        if any(kind(sql) == "insert" for sql, _ in self.db.calls()[-1:]):
+            # The server committed; the reply is still in flight.
+            HangingCommitConn.reached.set()
+            await asyncio.sleep(3600)
+
+
+async def test_cancel_during_commit_frees_the_claimed_row(
+    db: FakeDB, config: SnowflakeConfig
+) -> None:
+    HangingCommitConn.reached = asyncio.Event()
+
+    class Pool(FakePool):
+        @asynccontextmanager
+        async def acquire(self) -> AsyncIterator[FakeConn]:
+            yield HangingCommitConn(self.db)
+
+    p = AsyncPostgresProvider(pool=Pool(db), owner="me", create_table=False)
+    task = asyncio.create_task(p.acquire(config))
+    await HangingCommitConn.reached.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert db.kinds()[-2:] == ["insert", "abandon"]
+    assert db.calls()[-1][1] == ("default", 0, "me")
+
+
+async def test_cancel_while_closing_after_commit_frees_the_claimed_row(
+    db: FakeDB, config: SnowflakeConfig
+) -> None:
+    reached = asyncio.Event()
+
+    class SlowCloseConn(FakeConn):
+        async def close(self) -> None:
+            await super().close()
+            if any(kind(sql) == "insert" for sql, _ in self.db.calls()[-1:]):
+                reached.set()
+                await asyncio.sleep(3600)
+
+    async def connect(dsn: str) -> FakeConn:
+        db.log.append(("connect", dsn))
+        return SlowCloseConn(db)
+
+    setattr(sys.modules["asyncpg"], "connect", connect)  # noqa: B010
+    task = asyncio.create_task(make(db, owner="me", create_table=False).acquire(config))
+    await reached.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert db.kinds()[-2:] == ["insert", "abandon"]
+    assert db.calls()[-1][1] == ("default", 0, "me")
+
+
+async def test_cancel_before_any_claim_does_not_touch_rows(
+    db: FakeDB, config: SnowflakeConfig
+) -> None:
+    started = asyncio.Event()
+
+    class SlowConn(FakeConn):
+        async def fetch(self, query: str, *args: object) -> list[tuple[object, ...]]:
+            started.set()
+            await asyncio.sleep(3600)
+            raise AssertionError("not cancelled")
+
+    async def connect(dsn: str) -> FakeConn:
+        return SlowConn(db)
+
+    setattr(sys.modules["asyncpg"], "connect", connect)  # noqa: B010
+    task = asyncio.create_task(make(db, create_table=False).acquire(config))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert "abandon" not in db.kinds()
+
+
+async def test_pool_inherited_across_fork_is_refused(
+    db: FakeDB, config: SnowflakeConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = FakePool(db)
+    p = AsyncPostgresProvider(pool=pool)
+    parent = os.getpid()
+    monkeypatch.setattr(os, "getpid", lambda: parent + 1)
+    with pytest.raises(ProviderError, match="fork"):
+        await p.acquire(config)
+    assert pool.borrowed == 0
+
+
+async def test_dsn_provider_works_across_fork(
+    db: FakeDB, config: SnowflakeConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = make(db)
+    parent = os.getpid()
+    monkeypatch.setattr(os, "getpid", lambda: parent + 1)
+    lease = await p.acquire(config)
+    assert lease.worker_id == 0
 
 
 # -- integration ----------------------------------------------------------------

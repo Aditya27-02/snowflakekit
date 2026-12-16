@@ -56,6 +56,67 @@ def test_inspect_without_layout_is_usage_error(
     code, _, err = _run(capsys, "inspect", "123")
     assert code == 2
     assert "cannot detect layout" in err
+    assert "--preset default" in err
+    assert "--from-env" in err
+
+
+def test_inspect_preset_default(capsys: pytest.CaptureFixture[str]) -> None:
+    cfg = SnowflakeConfig()
+    value = cfg.compose(timestamp_ms=cfg.epoch_ms + 9, node_id=2, sequence=4)
+    code, out, _ = _run(capsys, "inspect", str(value), "--preset", "default")
+    assert code == 0
+    assert "node_id: 2" in out
+    assert "sequence: 4" in out
+
+
+def test_inspect_from_env(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = presets.discord()
+    value = cfg.compose(timestamp_ms=cfg.epoch_ms + 9, worker_id=5)
+    monkeypatch.setenv("SNOWFLAKEKIT_PRESET", "discord")
+    code, out, _ = _run(capsys, "inspect", str(value), "--from-env")
+    assert code == 0
+    assert "worker_id: 5" in out
+    monkeypatch.setenv("APP_SF_PRESET", "discord")
+    code, out, _ = _run(capsys, "inspect", str(value), "--from-env", "APP_SF_")
+    assert code == 0
+    assert "worker_id: 5" in out
+    code, _, err = _run(
+        capsys, "inspect", str(value), "--from-env", "--preset", "twitter"
+    )
+    assert code == 2
+    assert "--from-env" in err
+
+
+def test_inspect_codec(capsys: pytest.CaptureFixture[str]) -> None:
+    text = "0My4EYZEdtI"
+    code, out, _ = _run(
+        capsys, "inspect", text, "--preset", "twitter", "--codec", "base62", "--json"
+    )
+    assert code == 0
+    assert json.loads(out)[0]["id"] == "310931223683792896"
+
+
+def test_encode_auto_width_bits(capsys: pytest.CaptureFixture[str]) -> None:
+    value = str(1 << 90)
+    code, _, _ = _run(capsys, "encode", value, "--codec", "base62", "--width", "auto")
+    assert code == 1
+    code, out, _ = _run(
+        capsys,
+        "encode",
+        value,
+        "--codec",
+        "base62",
+        "--width",
+        "auto",
+        "--bits",
+        "96",
+    )
+    assert code == 0
+    assert len(out.strip()) == 17
+    code, out, _ = _run(capsys, "decode", out.strip(), "--codec", "base62")
+    assert out.strip() == value
 
 
 def test_inspect_bad_id_is_value_error(capsys: pytest.CaptureFixture[str]) -> None:
@@ -73,7 +134,7 @@ def test_generate_encoding_json(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 def test_generate_preset_needing_epoch(capsys: pytest.CaptureFixture[str]) -> None:
-    code, _, err = _run(capsys, "generate", "--preset", "instagram")
+    code, _, err = _run(capsys, "generate", "--preset", "bits32")
     assert code == 2
     assert "--epoch-ms" in err
     cfg = presets.instagram(epoch_ms=1_700_000_000_000)

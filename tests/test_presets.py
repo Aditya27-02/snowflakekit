@@ -13,8 +13,10 @@ from snowflakekit.core.info import parse_with
 from snowflakekit.errors import ConfigError
 from snowflakekit.presets import (
     DISCORD_EPOCH_MS,
+    INSTAGRAM_EPOCH_MS,
     PRESETS,
     SONYFLAKE_EPOCH_MS,
+    SONYFLAKE_V1_EPOCH_MS,
     TWITTER_EPOCH_MS,
     get_preset,
 )
@@ -60,7 +62,16 @@ TABLE: dict[str, tuple[Any, ...]] = {
         False,
         DISCORD_EPOCH_MS,
     ),
-    "instagram": (41, 1, 13, 0, 10, ("time", "node", "sequence"), False, None),
+    "instagram": (
+        41,
+        1,
+        13,
+        0,
+        10,
+        ("time", "node", "sequence"),
+        False,
+        INSTAGRAM_EPOCH_MS,
+    ),
     "mastodon": (48, 1, 0, 0, 16, ("time", "sequence"), False, 0),
     "js_safe": (41, 1, 0, 4, 8, ("time", "worker", "sequence"), True, DEFAULT_EPOCH_MS),
     "bits32": (21, 1000, 0, 3, 8, ("time", "worker", "sequence"), True, None),
@@ -116,10 +127,56 @@ def test_total_bits() -> None:
         assert _make(name).total_bits == bits
 
 
-@pytest.mark.parametrize("name", ["instagram", "bits32"])
-def test_epoch_required(name: str) -> None:
+def test_epoch_required() -> None:
     with pytest.raises(TypeError):
-        PRESETS[name]()
+        PRESETS["bits32"]()
+
+
+def test_epoch_constants() -> None:
+    assert SONYFLAKE_EPOCH_MS == 1735689600000  # Sonyflake v2: 2025-01-01
+    assert SONYFLAKE_V1_EPOCH_MS == 1409529600000  # Sonyflake v1: 2014-09-01
+    assert INSTAGRAM_EPOCH_MS == 1314220021721
+    assert SnowflakeConfig.instagram() == PRESETS["instagram"]()
+    assert PRESETS["instagram"](epoch_ms=1).epoch_ms == 1
+
+
+def test_instagram_docstring_matches_describe() -> None:
+    report = PRESETS["instagram"]().describe(now_ms=INSTAGRAM_EPOCH_MS)
+    assert report.int64_safe_until is not None
+    assert report.int64_safe_until.year == 2046
+    doc = PRESETS["instagram"].__doc__ or ""
+    assert "34.8 years" in doc
+    assert "2046" in doc
+
+
+def _vector(id_: int) -> dict[str, Any]:
+    match = [v for v in GOLDEN if v["id"] == id_]
+    assert len(match) == 1
+    return match[0]
+
+
+def test_golden_includes_real_world_vectors() -> None:
+    tweet = _vector(1888944671579078978)
+    assert tweet["preset"] == "twitter"
+    assert (tweet["timestamp_ms"], tweet["node_id"], tweet["worker_id"]) == (
+        1739194479256,
+        11,
+        8,
+    )
+    assert tweet["sequence"] == 322
+    ig = _vector(2715604631366879010)
+    assert (ig["preset"], ig["epoch_ms"]) == ("instagram", INSTAGRAM_EPOCH_MS)
+    assert (ig["timestamp_ms"], ig["node_id"], ig["sequence"]) == (
+        1637945320527,
+        465,
+        802,
+    )
+    sony_v1 = [
+        v
+        for v in GOLDEN
+        if v["preset"] == "sonyflake" and v["epoch_ms"] == SONYFLAKE_V1_EPOCH_MS
+    ]
+    assert sony_v1
 
 
 def test_ids_and_policy_passthrough() -> None:

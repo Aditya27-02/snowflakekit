@@ -16,7 +16,18 @@ if TYPE_CHECKING:
     from .info import SnowflakeInfo
     from .report import LayoutReport
 
-__all__ = ["DEFAULT_EPOCH_MS", "ClockKind", "ClockPolicy", "SnowflakeConfig"]
+__all__ = [
+    "DEFAULT_EPOCH_MS",
+    "DISCORD_EPOCH_MS",
+    "INSTAGRAM_EPOCH_MS",
+    "MASTODON_EPOCH_MS",
+    "SONYFLAKE_EPOCH_MS",
+    "SONYFLAKE_V1_EPOCH_MS",
+    "TWITTER_EPOCH_MS",
+    "ClockKind",
+    "ClockPolicy",
+    "SnowflakeConfig",
+]
 
 DEFAULT_EPOCH_MS: Final[int] = 1723323246031  # never change this value
 
@@ -25,7 +36,12 @@ DEFAULT_EPOCH_MS: Final[int] = 1723323246031  # never change this value
 # circular import; presets.py re-exports them.
 TWITTER_EPOCH_MS: Final[int] = 1288834974657
 DISCORD_EPOCH_MS: Final[int] = 1420070400000
-SONYFLAKE_EPOCH_MS: Final[int] = 1735689600000  # 2025-01-01 UTC
+# Sonyflake v2's default StartTime (2025-01-01 UTC). IDs minted by
+# sony/sonyflake v1 used 2014-09-01 UTC: pass SONYFLAKE_V1_EPOCH_MS for those.
+SONYFLAKE_EPOCH_MS: Final[int] = 1735689600000
+SONYFLAKE_V1_EPOCH_MS: Final[int] = 1409529600000
+# Epoch that decodes public Instagram IDs (2011-08-24 21:07:01.721 UTC).
+INSTAGRAM_EPOCH_MS: Final[int] = 1314220021721
 MASTODON_EPOCH_MS: Final[int] = 0
 
 ClockPolicy = Literal["wait", "raise", "logical"]
@@ -85,6 +101,9 @@ class SnowflakeConfig:
 
     def __post_init__(self) -> None:
         """Build the layout, then validate."""
+        if isinstance(self.order, list):
+            # A list would break equality with the tuple default and hashing.
+            object.__setattr__(self, "order", tuple(self.order))
         self._check_types()
         layout = Layout.from_bits(
             time_bits=self.time_bits,
@@ -363,7 +382,7 @@ class SnowflakeConfig:
     def instagram(
         cls,
         *,
-        epoch_ms: int,
+        epoch_ms: int = INSTAGRAM_EPOCH_MS,
         node_id: int = 0,
         worker_id: int = 0,
         clock_backwards: ClockPolicy = "wait",

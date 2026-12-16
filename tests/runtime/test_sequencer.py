@@ -696,3 +696,62 @@ def test_property_floor_keeps_ids_unique(
                 floor = None
             issued.append((result.unit, result.sequence))
     assert issued == sorted(set(issued))
+
+
+# --------------------------------------------------------------------------
+# Handover floor ahead of this host's clock
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_floor_ahead_beyond_limit_says_cross_host_skew(policy: ClockPolicy) -> None:
+    c = cfg(policy=policy)
+    state = SequencerState()
+    apply_floor(state, 50, c)
+    assert state.floor_unit == 50
+    before = snap(state)
+    with pytest.raises(ClockMovedBackwardsError) as info:
+        step(state, EPOCH, c)
+    msg = str(info.value)
+    assert "previous holder of this worker ID" in msg
+    assert "50 ms ahead of this host's clock" in msg
+    assert "NTP" in msg and "max_backwards_ms" in msg and "clock_backwards" in msg
+    assert info.value.behind_ms == 50
+    assert info.value.limit_ms == 10
+    assert info.value.handover is True
+    assert snap(state) == before
+
+
+def test_own_floor_is_not_reported_as_handover() -> None:
+    c = cfg()
+    state = SequencerState()
+    step(state, EPOCH + 100, c)
+    apply_floor(state, state.last_unit, c, handover=False)
+    assert state.floor_unit == -1
+    with pytest.raises(ClockMovedBackwardsError, match="Clock moved backwards"):
+        step(state, EPOCH + 50, c)
+
+
+def test_backwards_step_after_reaching_floor_keeps_plain_message() -> None:
+    c = cfg()
+    state = SequencerState()
+    apply_floor(state, 50, c)
+    step(state, EPOCH + 60, c)  # our clock passed the floor
+    with pytest.raises(ClockMovedBackwardsError, match="Clock moved backwards") as info:
+        step(state, EPOCH + 20, c)
+    assert info.value.handover is False
+
+
+def test_lower_floor_is_not_recorded() -> None:
+    c = cfg()
+    state = SequencerState()
+    step(state, EPOCH + 100, c)
+    apply_floor(state, 40, c)
+    assert state.floor_unit == -1
+
+
+def test_floor_ahead_within_limit_still_waits() -> None:
+    c = cfg(policy="wait")
+    state = SequencerState()
+    apply_floor(state, 5, c)
+    assert step(state, EPOCH, c) == Wait(0.005, "backwards", 5)

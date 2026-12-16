@@ -22,6 +22,7 @@ import threading
 import time
 import warnings
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -215,7 +216,7 @@ def test_lease_child_gets_another_worker_and_disjoint_ids(
 
 
 def _slot_owner(path: Path, slot: int) -> object:
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn:
         row = conn.execute(
             "SELECT owner FROM snowflakekit_workers WHERE slot = ?", (slot,)
         ).fetchone()

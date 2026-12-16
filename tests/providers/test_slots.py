@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import signal
 import subprocess
@@ -11,16 +12,18 @@ from pathlib import Path
 
 import pytest
 
-from snowflakekit import SnowflakeConfig
+from snowflakekit import SnowflakeConfig, SnowflakeGenerator
 from snowflakekit.errors import (
     LeaseLostError,
     NoWorkerIdAvailableError,
     ProviderError,
 )
+from snowflakekit.presets import bits48
 from snowflakekit.providers import slots as slots_mod
 from snowflakekit.providers.base import Lease
 from snowflakekit.providers.slots import SlotProvider
-from snowflakekit.testing import provider_conformance
+from snowflakekit.runtime.lease import LeaseManager
+from snowflakekit.testing import FakeClock, provider_conformance
 
 pytestmark = pytest.mark.posix
 
@@ -62,7 +65,7 @@ def test_acquire_maps_slots_and_creates_files(lock_dir: Path) -> None:
     b = p.acquire(cfg)
     assert (a.node_id, a.worker_id) == (3, 0)
     assert (b.node_id, b.worker_id) == (3, 1)
-    assert a.expires_at is None and a.ttl_s is None
+    assert a.expires_at is not None and a.ttl_s == 30.0
     assert a.last_timestamp_ms is None
     assert (lock_dir / "api-0.lock").exists()
     assert (lock_dir / "api-1.lock").exists()
@@ -116,13 +119,13 @@ def test_timestamp_round_trip_and_garbage(lock_dir: Path) -> None:
     p = SlotProvider(lock_dir, max_slots=1)
     lease = p.acquire(cfg)
     p.renew(lease, 1_000)
-    assert (lock_dir / "default-0.lock").read_text() == "1000\n"
+    assert (lock_dir / "default-0.lock").read_text() == "1000 held\n"
     p.release(lease, 2_000_000)
     assert p.acquire(cfg).last_timestamp_ms == 2_000_000
 
     garbage_dir = lock_dir.parent / "garbage"
     garbage_dir.mkdir(mode=0o700)
-    (garbage_dir / "default-0.lock").write_text("not a number")
+    (garbage_dir / "default-0.lock").write_text("")
     assert SlotProvider(garbage_dir).acquire(cfg).last_timestamp_ms is None
 
 
@@ -312,3 +315,236 @@ def test_fork_child_gets_other_slot_and_keeps_parent_lock(lock_dir: Path) -> Non
     assert other.worker_id != 0
     p.release(other, 0)
     p.release(parent_lease, 0)
+
+
+# -- S5.12: dead holders, unlinked files, TTL, fork and GC ---------------------
+
+
+def test_slot_lease_has_ttl_and_renew_extends(lock_dir: Path) -> None:
+    clock = FakeClock()
+    p = SlotProvider(lock_dir, max_slots=1, clock=clock, ttl_s=12.0)
+    lease = p.acquire(SnowflakeConfig())
+    assert lease.ttl_s == 12.0
+    assert lease.expires_at == clock.monotonic() + 12.0
+    clock.advance(5_000)
+    renewed = p.renew(lease, 0)
+    assert renewed.expires_at == clock.monotonic() + 12.0
+    assert renewed.token is lease.token
+    p.release(renewed, 0)
+
+
+@pytest.mark.parametrize("ttl_s", [0, -1.0, float("nan"), True, "30"])
+def test_bad_ttl_rejected(lock_dir: Path, ttl_s: object) -> None:
+    with pytest.raises(ValueError, match="ttl_s"):
+        SlotProvider(lock_dir, ttl_s=ttl_s)  # type: ignore[arg-type]
+
+
+def test_renew_touches_lock_file(lock_dir: Path) -> None:
+    p = SlotProvider(lock_dir, max_slots=1)
+    lease = p.acquire(SnowflakeConfig())
+    path = lock_dir / "default-0.lock"
+    os.utime(path, (1_000_000, 1_000_000))
+    p.renew(lease, 0)
+    assert path.stat().st_mtime > 1_000_000 + 86_400
+    p.release(lease, 0)
+
+
+def test_held_marker_written_on_acquire_and_cleared_on_release(
+    lock_dir: Path,
+) -> None:
+    p = SlotProvider(lock_dir, max_slots=1)
+    path = lock_dir / "default-0.lock"
+    lease = p.acquire(SnowflakeConfig())
+    assert path.read_text() == "held\n"
+    p.renew(lease, 1_000)
+    assert path.read_text() == "1000 held\n"
+    p.release(lease, 2_000)
+    assert path.read_text() == "2000\n"
+
+
+def test_dead_holder_slot_floors_last_ts_at_now(lock_dir: Path) -> None:
+    clock = FakeClock()
+    p = SlotProvider(lock_dir, max_slots=1, clock=clock)
+    lease = p.acquire(SnowflakeConfig())
+    p.renew(lease, 5)  # stored value far in the past
+    _abandon(lease)  # SIGKILL: lock freed, nothing written
+    taken = p.acquire(SnowflakeConfig())
+    assert taken.last_timestamp_ms == clock.now_ms()
+    p.release(taken, 0)
+
+
+def test_dead_holder_floor_includes_logical_lead(lock_dir: Path) -> None:
+    clock = FakeClock()
+    cfg = SnowflakeConfig(clock_backwards="logical", max_backwards_ms=250)
+    p = SlotProvider(lock_dir, max_slots=1, clock=clock)
+    _abandon(p.acquire(cfg))
+    taken = p.acquire(cfg)
+    assert taken.last_timestamp_ms == clock.now_ms() + 250
+    p.release(taken, 0)
+
+
+def test_dead_holder_keeps_larger_stored_value(lock_dir: Path) -> None:
+    clock = FakeClock()
+    p = SlotProvider(lock_dir, max_slots=1, clock=clock)
+    lease = p.acquire(SnowflakeConfig())
+    future = clock.now_ms() + 60_000
+    p.renew(lease, future)
+    _abandon(lease)
+    taken = p.acquire(SnowflakeConfig())
+    assert taken.last_timestamp_ms == future
+    p.release(taken, 0)
+
+
+def test_garbage_lock_file_counts_as_dirty(lock_dir: Path) -> None:
+    clock = FakeClock()
+    lock_dir.mkdir(mode=0o700)
+    (lock_dir / "default-0.lock").write_text("1000\nheld\n")  # torn write
+    lease = SlotProvider(lock_dir, max_slots=1, clock=clock).acquire(SnowflakeConfig())
+    assert lease.last_timestamp_ms == clock.now_ms()
+
+
+def test_sigkilled_holder_ids_disjoint_in_process(lock_dir: Path) -> None:
+    """A dies holding the slot inside a 1 s time unit; B must not reuse it."""
+    clock = FakeClock()
+    cfg = bits48()
+    a = SnowflakeGenerator(
+        cfg, worker_ids=SlotProvider(lock_dir, clock=clock), clock=clock
+    )
+    ids_a = set(a.next_ids(50))
+    lease_a = a._holder.peek()
+    assert lease_a is not None
+    _abandon(lease_a)
+    b = SnowflakeGenerator(
+        cfg, worker_ids=SlotProvider(lock_dir, clock=clock), clock=clock
+    )
+    ids_b = set(b.next_ids(50))
+    assert b.worker_id == a.worker_id
+    assert not ids_a & ids_b
+    b.close()
+    a.close()
+
+
+_KILLED_CHILD = textwrap.dedent(
+    """
+    import os, sys
+    from snowflakekit import SnowflakeGenerator
+    from snowflakekit.presets import bits48
+    from snowflakekit.providers.slots import SlotProvider
+
+    g = SnowflakeGenerator(bits48(), worker_ids=SlotProvider(sys.argv[1]))
+    ids = [int(g.next_id()) for _ in range(50)]
+    print(g.worker_id, *ids, flush=True)
+    os.kill(os.getpid(), 9)
+    """
+)
+
+
+@pytest.mark.slow
+def test_sigkilled_holder_ids_disjoint_subprocess(lock_dir: Path) -> None:
+    out = subprocess.run(
+        [sys.executable, "-c", _KILLED_CHILD, str(lock_dir)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    ).stdout.split()
+    worker_a, ids_a = int(out[0]), set(map(int, out[1:]))
+    assert len(ids_a) == 50
+    b = SnowflakeGenerator(bits48(), worker_ids=SlotProvider(lock_dir))
+    ids_b = set(b.next_ids(50))
+    assert b.worker_id == worker_a
+    assert not ids_a & ids_b
+    assert min(ids_b) > max(ids_a)
+    b.close()
+
+
+def test_unlinked_lock_file_fences_after_ttl(lock_dir: Path) -> None:
+    clock = FakeClock()
+    cfg = SnowflakeConfig()
+    m = LeaseManager(
+        SlotProvider(lock_dir, max_slots=2, clock=clock, ttl_s=30.0),
+        cfg,
+        clock,
+        heartbeat=False,
+    )
+    assert m.ensure().worker_id == 0
+    (lock_dir / "default-0.lock").unlink()  # tmpfiles cleaner
+    clock.advance(31_000)  # heartbeat dead: the fence still comes
+    assert m.peek() is None
+    m.close()
+
+
+def test_unlinked_lock_file_dropped_at_next_heartbeat(lock_dir: Path) -> None:
+    clock = FakeClock()
+    m = LeaseManager(
+        SlotProvider(lock_dir, max_slots=2, clock=clock, ttl_s=30.0),
+        SnowflakeConfig(),
+        clock,
+        heartbeat=False,
+    )
+    m.ensure()
+    (lock_dir / "default-0.lock").unlink()
+    clock.advance(10_001)
+    m.tick()
+    assert m.peek() is None
+    m.close()
+
+
+def test_conformance_with_advance(lock_dir: Path) -> None:
+    clock = FakeClock()
+    provider_conformance(
+        lambda: SlotProvider(lock_dir, max_slots=4, clock=clock),
+        config=SnowflakeConfig(),
+        force_expire=_abandon,
+        capacity=4,
+        clock=clock,
+        advance=lambda s: clock.advance(s * 1000),
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_fork_closes_inherited_descriptors(lock_dir: Path) -> None:
+    p = SlotProvider(lock_dir, max_slots=4)
+    lease = p.acquire(SnowflakeConfig())
+    token = lease.token
+    assert isinstance(token, slots_mod._SlotToken)
+    parent_fd = token.fd
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - runs in the child
+        code = 1
+        try:
+            os.close(read_fd)
+            try:
+                os.fstat(parent_fd)
+                state = "open"
+            except OSError:
+                state = "closed"
+            os.write(write_fd, f"{token.fd} {state}".encode())
+            code = 0
+        finally:
+            os._exit(code)
+    os.close(write_fd)
+    with os.fdopen(read_fd) as f:
+        out = f.read()
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert out == "-1 closed"
+    # The parent's lock survived the child's close.
+    p.renew(lease, 0)
+    with pytest.raises(NoWorkerIdAvailableError):
+        SlotProvider(lock_dir, max_slots=1).acquire(SnowflakeConfig())
+    p.release(lease, 0)
+
+
+def test_garbage_collected_token_frees_slot(lock_dir: Path) -> None:
+    p = SlotProvider(lock_dir, max_slots=1)
+    lease = p.acquire(SnowflakeConfig())
+    fd = lease.token.fd  # type: ignore[attr-defined]
+    del lease
+    gc.collect()
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    again = p.acquire(SnowflakeConfig())
+    assert again.worker_id == 0
+    p.release(again, 0)

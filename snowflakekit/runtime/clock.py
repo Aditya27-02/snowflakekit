@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import sys
 import time
+from collections.abc import Callable
+from types import ModuleType
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from ..errors import ConfigError
@@ -35,16 +39,77 @@ class Clock(Protocol):
         ...
 
 
+# Lease deadlines and the self-fence are measured on ``Clock.monotonic()``,
+# while the backend expires a lease on its own clock, which keeps running
+# while this host is suspended. A monotonic clock that stops during suspend
+# lets a process wake up past its TTL still believing it holds the slot that
+# the backend already gave to another process: duplicate IDs. So the system
+# clock needs a monotonic source that counts time spent suspended:
+#
+# - Linux: ``time.monotonic()`` is ``CLOCK_MONOTONIC``, which stops during
+#   suspend. ``CLOCK_BOOTTIME`` is the same clock plus suspended time.
+# - macOS: ``time.monotonic()`` is ``mach_absolute_time()``, which stops
+#   during sleep. Darwin's ``clock_gettime(CLOCK_MONOTONIC)`` is based on
+#   ``mach_continuous_time()`` and keeps counting while asleep (the clock
+#   that stops is ``CLOCK_UPTIME_RAW``).
+# - Windows: ``time.monotonic()`` (``QueryPerformanceCounter``) keeps
+#   counting through sleep and hibernation; it is used as is.
+# - Anything else: ``time.monotonic()``.
+#
+# A candidate clock is read once while selecting; if the read fails (an old
+# kernel, a sandbox), the next candidate is used. The choice is made once at
+# import.
+
+
+def _select_monotonic(
+    platform: str = sys.platform, clock: ModuleType = time
+) -> tuple[Callable[[], float], str]:
+    """Pick the monotonic source that keeps counting while the host sleeps.
+
+    Args:
+        platform: A ``sys.platform`` value.
+        clock: The ``time`` module (replaceable in tests).
+
+    Returns:
+        The function to call and a short name of the clock it reads.
+    """
+    candidates: list[str] = []
+    if platform.startswith("linux"):
+        candidates.append("CLOCK_BOOTTIME")
+    elif platform == "darwin":
+        candidates.append("CLOCK_MONOTONIC")
+    gettime = getattr(clock, "clock_gettime", None)
+    for name in candidates:
+        clock_id = getattr(clock, name, None)
+        if gettime is None or clock_id is None:
+            continue
+        fn: Callable[[], float] = functools.partial(gettime, clock_id)
+        try:
+            fn()
+        except OSError:
+            continue
+        return fn, name
+    fallback: Callable[[], float] = clock.monotonic
+    return fallback, "monotonic"
+
+
+_monotonic, _MONOTONIC_SOURCE = _select_monotonic()
+
+
 class SystemClock:
-    """The real clock: ``time.time_ns``, ``time.monotonic``, ``time.sleep``."""
+    """The real clock: ``time.time_ns``, ``time.sleep``, and a monotonic clock.
+
+    ``monotonic()`` counts time the host spent suspended: ``CLOCK_BOOTTIME``
+    on Linux, ``CLOCK_MONOTONIC`` on macOS, ``time.monotonic()`` elsewhere.
+    """
 
     def now_ms(self) -> int:
         """Return the wall-clock time in Unix epoch milliseconds."""
         return time.time_ns() // 1_000_000
 
     def monotonic(self) -> float:
-        """Return ``time.monotonic()``."""
-        return time.monotonic()
+        """Return monotonic seconds that include time spent suspended."""
+        return _monotonic()
 
     def sleep(self, seconds: float) -> None:
         """Block for ``seconds``."""

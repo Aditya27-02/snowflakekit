@@ -112,6 +112,8 @@ class SnowflakeGenerator:
         self._ids_generated = 0
         self._sequence_waits = 0
         self._clock_backwards_events = 0
+        # The event loop the async methods last ran on (async providers).
+        self._bound_loop: asyncio.AbstractEventLoop | None = None
 
         if is_static:
             # Static leases are known now: validate the IDs at construction.
@@ -194,7 +196,7 @@ class SnowflakeGenerator:
             self._worker_id,
         )
         if self._lease is not None and not same_ids:
-            apply_floor(state, state.last_unit, self._step_cfg)
+            apply_floor(state, state.last_unit, self._step_cfg, handover=False)
         last_ts = lease.last_timestamp_ms
         if last_ts is not None and last_ts >= self._epoch_ms:
             unit = (last_ts - self._epoch_ms) // self._unit_ms
@@ -313,9 +315,21 @@ class SnowflakeGenerator:
         if self._async_provider:
             raise TypeError(_ASYNC_ONLY_MSG)
 
+    def _check_loop(self) -> None:
+        """Move the lease heartbeat to the running loop if the loop changed.
+
+        One identity compare per call; the holder is touched only on a change.
+        """
+        loop = asyncio.get_running_loop()
+        if loop is not self._bound_loop:
+            self._bound_loop = loop
+            self._holder.bind_loop()
+
     async def _aensure(self) -> None:
         if self._async_provider:
             await self._holder.aensure()
+            # aensure started the heartbeat on this loop.
+            self._bound_loop = asyncio.get_running_loop()
         else:
             await asyncio.to_thread(self._holder.ensure)
 
@@ -354,6 +368,8 @@ class SnowflakeGenerator:
             TimeExhaustedError: The time bits are exhausted.
             ClockMovedBackwardsError: The clock moved back beyond the policy.
         """
+        if self._async_provider:
+            self._check_loop()
         while True:
             result = self._attempt()
             if isinstance(result, int):
@@ -396,6 +412,8 @@ class SnowflakeGenerator:
         """
         if n < 1:
             raise ValueError(f"n must be >= 1, got {n}")
+        if self._async_provider:
+            self._check_loop()
         out: list[int] = []
         while len(out) < n:
             result = self._attempt_batch(out, n - len(out))

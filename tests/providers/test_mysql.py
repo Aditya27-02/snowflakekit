@@ -21,6 +21,7 @@ import pytest
 
 from snowflakekit import SnowflakeConfig
 from snowflakekit.errors import (
+    ConfigError,
     LeaseLostError,
     MissingExtraError,
     ProviderError,
@@ -39,6 +40,9 @@ from tests.fakes.recording_dbapi import (
 
 TABLE = "snowflakekit_workers"
 SQL = MYSQL.statements(TABLE)
+# Binary collation: namespace and owner compare byte for byte, as on
+# Postgres and SQLite.
+TEXT_TYPE = "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
 
 # Parameter count of each statement (see SqlStatements' docstring).
 PARAM_COUNTS = {
@@ -49,6 +53,7 @@ PARAM_COUNTS = {
     "insert": 4,
     "renew": 6,
     "release": 5,
+    "abandon": 3,
 }
 
 
@@ -105,7 +110,8 @@ def sql_texts(db: RecordingDB) -> list[str]:
 def test_dialect_fields() -> None:
     assert MYSQL.name == "mysql"
     assert MYSQL.paramstyle == "format"
-    assert MYSQL.text_type == "VARCHAR(255)"
+    assert MYSQL.text_type == TEXT_TYPE
+    assert MYSQL.max_text_len == 255
     assert MYSQL.timestamp_type == "DATETIME(6)"
     assert MYSQL.begin is None
     assert MYSQL.insert_prefix == "INSERT IGNORE INTO"
@@ -116,8 +122,8 @@ def test_dialect_fields() -> None:
 def test_create_table_ddl() -> None:
     ddl = SQL.create_table
     assert ddl.startswith(f"CREATE TABLE IF NOT EXISTS {TABLE} (")
-    assert "namespace VARCHAR(255) NOT NULL" in ddl
-    assert "owner VARCHAR(255) NULL" in ddl
+    assert f"namespace {TEXT_TYPE} NOT NULL" in ddl
+    assert f"owner {TEXT_TYPE} NULL" in ddl
     assert "expires_at DATETIME(6) NOT NULL" in ddl
     assert "last_ts BIGINT NULL" in ddl
     assert "PRIMARY KEY (namespace, slot)" in ddl
@@ -243,6 +249,21 @@ def test_values_are_never_in_sql_text() -> None:
         assert "EVIL" not in call.sql
         assert "NSX" not in call.sql
         assert "98765432" not in call.sql
+
+
+@pytest.mark.parametrize("field", ["namespace", "owner"])
+def test_text_longer_than_the_column_is_rejected(field: str) -> None:
+    # INSERT IGNORE would silently truncate it to 255 characters, so renew
+    # would never match the stored owner.
+    db = make_db()
+    SqlLeaseProvider(db.connect, dialect=MYSQL, **{field: "x" * 255})
+    with pytest.raises(ConfigError, match=field):
+        SqlLeaseProvider(db.connect, dialect=MYSQL, **{field: "x" * 256})
+    with pytest.raises(ConfigError, match=field):
+        MySQLProvider(
+            host="h", user="u", password="p", database="d", **{field: "é" * 256}
+        )
+    assert db.log == []
 
 
 def test_driver_error_rolls_back_and_raises_provider_error() -> None:

@@ -10,7 +10,11 @@ dialect also works with other ``format``/``pyformat`` drivers.
 :func:`PostgresProvider` is a thin factory around
 :class:`~snowflakekit.providers.sql.SqlLeaseProvider` that opens each
 connection with ``psycopg.connect(conninfo, autocommit=True)``; the dialect's
-``BEGIN`` then opens each transaction explicitly. psycopg is imported only
+``BEGIN ISOLATION LEVEL READ COMMITTED`` then opens each transaction
+explicitly. The level is pinned because the claim relies on it: under
+``REPEATABLE READ`` or ``SERIALIZABLE`` (a server or role default some sites
+set) a concurrent claim fails with a serialization error instead of
+re-checking the row. psycopg is imported only
 when the factory is called, so this module imports without it.
 """
 
@@ -29,8 +33,8 @@ if TYPE_CHECKING:
 __all__ = ["POSTGRES", "PostgresProvider"]
 
 #: PostgreSQL: ``timestamptz`` deadlines against ``now()``, ``%s`` parameters,
-#: ``ON CONFLICT DO NOTHING`` for the insert step, and an explicit ``BEGIN``
-#: (connections run in autocommit mode).
+#: ``ON CONFLICT DO NOTHING`` for the insert step, and an explicit
+#: ``READ COMMITTED`` transaction (connections run in autocommit mode).
 POSTGRES = SqlDialect(
     name="postgres",
     paramstyle="format",
@@ -38,7 +42,7 @@ POSTGRES = SqlDialect(
     timestamp_type="TIMESTAMPTZ",
     now="now()",
     expires="now() + {ttl} * interval '1 second'",
-    begin="BEGIN",
+    begin="BEGIN ISOLATION LEVEL READ COMMITTED",
     insert_prefix="INSERT INTO",
     insert_suffix=" ON CONFLICT DO NOTHING",
 )

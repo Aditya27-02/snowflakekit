@@ -38,7 +38,18 @@ class _UsageError(Exception):
 
 def _add_layout_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("layout")
-    group.add_argument("--preset", help="named preset (twitter, discord, ...)")
+    group.add_argument(
+        "--preset",
+        help="named preset (twitter, discord, ...) or 'default' for SnowflakeConfig()",
+    )
+    group.add_argument(
+        "--from-env",
+        nargs="?",
+        const="SNOWFLAKEKIT_",
+        metavar="PREFIX",
+        help="read the config from PREFIX* environment variables "
+        "(default prefix SNOWFLAKEKIT_)",
+    )
     group.add_argument("--epoch-ms", type=int, help="custom epoch in Unix ms")
     group.add_argument("--time-unit-ms", type=int, help="length of a time unit in ms")
     group.add_argument("--time-bits", type=int)
@@ -57,6 +68,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("inspect", help="decode IDs into their fields")
     p.add_argument("ids", nargs="+", metavar="ID")
     _add_layout_args(p)
+    p.add_argument(
+        "--codec",
+        choices=sorted(encoding.CODECS),
+        help="decode the IDs from this codec first",
+    )
     p.add_argument("--json", action="store_true", help="print JSON")
 
     p = sub.add_parser("generate", help="generate IDs")
@@ -71,6 +87,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("value", type=int)
     p.add_argument("--codec", required=True, choices=sorted(encoding.CODECS))
     p.add_argument("--width", default=None, help="fixed width or 'auto'")
+    p.add_argument(
+        "--bits",
+        type=int,
+        default=64,
+        help="ID width in bits used by --width auto (default 64)",
+    )
 
     p = sub.add_parser("decode", help="decode text with a codec")
     p.add_argument("text")
@@ -82,8 +104,11 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_DEFAULT_PRESET = "default"
+
+
 def _has_layout(args: argparse.Namespace) -> bool:
-    if args.preset is not None:
+    if args.preset is not None or args.from_env is not None:
         return True
     return any(getattr(args, name) not in (None, False) for name in _LAYOUT_OPTIONS)
 
@@ -96,6 +121,13 @@ def _config_from_args(args: argparse.Namespace) -> SnowflakeConfig:
             overrides[name] = value
     if args.unsigned:
         overrides["signed"] = False
+    if args.from_env is not None:
+        if args.preset is not None:
+            raise _UsageError("pass only one of --from-env or --preset")
+        config = SnowflakeConfig.from_env(args.from_env)
+        return dataclasses.replace(config, **overrides) if overrides else config  # type: ignore[arg-type]
+    if args.preset is not None and args.preset.strip().lower() == _DEFAULT_PRESET:
+        return SnowflakeConfig(**overrides)  # type: ignore[arg-type]
     if args.preset is not None:
         extra = {"epoch_ms": args.epoch_ms} if args.epoch_ms is not None else {}
         try:
@@ -114,10 +146,17 @@ def _dump(data: object) -> None:
 def _cmd_inspect(args: argparse.Namespace) -> int:
     if not _has_layout(args):
         raise _UsageError(
-            "cannot detect layout from an ID; pass --preset or the bit options"
+            "cannot detect layout from an ID; pass --preset NAME "
+            "(--preset default for SnowflakeConfig()), --from-env [PREFIX], "
+            "or the bit options"
         )
     config = _config_from_args(args)
-    infos = [parse(text, config=config) for text in args.ids]
+    if args.codec:
+        codec = encoding.get_codec(args.codec)
+        values: list[int | str] = [codec.decode(text) for text in args.ids]
+    else:
+        values = list(args.ids)
+    infos = [parse(value, config=config) for value in values]
     if args.json:
         _dump([info.as_dict() for info in infos])
         return 0
@@ -162,7 +201,7 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         except ValueError:
             raise _UsageError("--width must be an integer or 'auto'") from None
     codec = encoding.get_codec(args.codec)
-    print(codec.encode(args.value, width))  # type: ignore[arg-type]
+    print(codec.encode(args.value, width, bits=args.bits))  # type: ignore[arg-type]
     return 0
 
 

@@ -4,7 +4,13 @@
 :class:`~snowflakekit.providers.sql.SqlLeaseProvider`:
 
 - ``namespace`` and ``owner`` are ``VARCHAR(255)`` (MySQL cannot index
-  ``TEXT`` in a primary key without a prefix length).
+  ``TEXT`` in a primary key without a prefix length) with the binary
+  collation ``utf8mb4_bin``, so they compare byte for byte as on Postgres
+  and SQLite rather than case-insensitively. ``utf8mb4_bin`` pads, so
+  trailing spaces are ignored in comparisons: ``"a"`` and ``"a "`` name the
+  same namespace. Values longer than 255 characters are refused at
+  construction (``INSERT IGNORE`` would truncate them silently and the
+  provider would never find its own row again).
 - ``expires_at`` is ``DATETIME(6)`` and is compared with
   ``UTC_TIMESTAMP(6)``, not ``NOW(6)``. ``NOW()`` follows the session time
   zone, so two clients with different ``time_zone`` settings, or a DST jump
@@ -46,7 +52,7 @@ _NOW = "UTC_TIMESTAMP(6)"
 MYSQL = SqlDialect(
     name="mysql",
     paramstyle="format",
-    text_type="VARCHAR(255)",
+    text_type="VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
     timestamp_type="DATETIME(6)",
     now=_NOW,
     expires=(
@@ -56,6 +62,7 @@ MYSQL = SqlDialect(
     insert_prefix="INSERT IGNORE INTO",
     insert_suffix="",
     table_options=" ENGINE=InnoDB",
+    max_text_len=255,
 )
 
 
@@ -98,7 +105,8 @@ def MySQLProvider(
 
     Raises:
         MissingExtraError: PyMySQL is not installed.
-        ConfigError: Invalid table name, ``ttl_s``, ``target`` or ``owner``.
+        ConfigError: Invalid table name, ``ttl_s``, ``target``, or a
+            ``namespace`` or ``owner`` longer than 255 characters.
     """
     try:
         import pymysql

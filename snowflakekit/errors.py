@@ -76,15 +76,28 @@ class ClockMovedBackwardsError(ClockError):
     Attributes:
         behind_ms: How far the clock is behind the last issued time, in ms.
         limit_ms: The largest backwards step the policy tolerates, in ms.
+        handover: True when the lead comes from a lease-handover floor (the
+            previous holder of the worker ID ran ahead of this host's clock),
+            not from this host's own clock stepping back.
     """
 
-    def __init__(self, behind_ms: int, *, limit_ms: int) -> None:
-        super().__init__(
-            f"Clock moved backwards by {behind_ms} ms (limit {limit_ms} ms); "
-            "refusing to issue IDs."
-        )
+    def __init__(
+        self,
+        behind_ms: int,
+        *,
+        limit_ms: int,
+        handover: bool = False,
+        message: str | None = None,
+    ) -> None:
+        if message is None:
+            message = (
+                f"Clock moved backwards by {behind_ms} ms "
+                f"(limit {limit_ms} ms); refusing to issue IDs."
+            )
+        super().__init__(message)
         self.behind_ms = behind_ms
         self.limit_ms = limit_ms
+        self.handover = handover
 
 
 class ForkedGeneratorError(SnowflakeError):

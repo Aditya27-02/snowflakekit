@@ -122,7 +122,7 @@ Every provider raises `NoWorkerIdAvailableError` when all slots are taken and `P
 
 ### `SlotProvider` (one host, no server)
 
-Claims the first free lock file `<dir>/<namespace>-<n>.lock` with `fcntl.flock`. The kernel frees the lock when the process exits or dies, so there is no TTL and no heartbeat. POSIX only (it raises `ProviderError` on Windows). The default directory is `$XDG_RUNTIME_DIR/snowflakekit`, else a private directory under the temp directory.
+Claims the first free lock file `<dir>/<namespace>-<n>.lock` with `fcntl.flock`. The kernel frees the lock when the process exits or dies, even under `SIGKILL`. The lease still has a local TTL (`ttl_s=`, 30 s by default) so the heartbeat checks the lock file every 10 s; see [clock, fork and fencing](clock-fork-fencing.md). POSIX only (it raises `ProviderError` on Windows). The default directory is `$XDG_RUNTIME_DIR/snowflakekit`, else a private directory under the temp directory.
 
 ```python
 import tempfile
@@ -137,7 +137,7 @@ with tempfile.TemporaryDirectory() as lock_dir:
             print(one.worker_id, two.worker_id)  # 0 1
 ```
 
-Limits: unique only among processes that see the same lock directory, which in a container means the same container or a shared volume. Lock files on a network filesystem (NFS) are not reliable. The slot is not re-acquired by the same lease after `fork()`; a forked child that asks for a new lease gets a different slot. Install: nothing (core).
+Limits: unique only among processes that see the same lock directory, which in a container means the same container or a shared volume. Lock files on a network filesystem (NFS) are not reliable. Do not put the lock directory where a temp-file cleaner (`systemd-tmpfiles`, `tmpreaper`) runs, and note that `/run/user/<uid>` (the `$XDG_RUNTIME_DIR` default) is wiped at logout: a deleted lock file makes the holder stop at its next renewal. The slot is not re-acquired by the same lease after `fork()`; a forked child that asks for a new lease gets a different slot. Install: nothing (core).
 
 ### SQL providers: `SqlLeaseProvider`, `PostgresProvider`, `MySQLProvider`
 
@@ -176,9 +176,13 @@ Install: `pip install 'snowflakekit[postgres]'` (psycopg 3) or `pip install 'sno
 
 Limits: every acquire, renew and release opens a connection, so size your connection limit for one connection per generator every `ttl_s / 3` seconds. MySQL needs matched-row counts; `MySQLProvider` sets `CLIENT.FOUND_ROWS` and compares against `UTC_TIMESTAMP(6)`, so session time zones do not matter. If you build `SqlLeaseProvider(connect, dialect=MYSQL)` by hand you must set that flag yourself. The table name is validated and interpolated; every value is a bound parameter.
 
+On MySQL, `namespace` and `owner` are `VARCHAR(255)` with the binary collation `utf8mb4_bin`, so they compare case-sensitively as on Postgres and SQLite, but trailing spaces are ignored (`"a"` and `"a "` are one namespace). A longer value raises `ConfigError` at construction. The `slot` column is a 32-bit `INTEGER`, so at most `2**31 - 1` slots are used even when the layout has more (`bits96` with `target="combined"`). Postgres transactions run at `READ COMMITTED` whatever the server default.
+
+Because expiry follows the database host's clock, a forward step of that clock (an NTP jump, a manual `date -s`) can make a live row look expired, and another process can take its slot while the holder still issues IDs, which can produce duplicates. Run the database host with a slewing time daemon (chrony or ntpd with stepping disabled after boot) rather than one that steps the clock.
+
 ### `AsyncPostgresProvider` (asyncpg)
 
-The same table and lease semantics as `PostgresProvider`, but with coroutine `acquire`, `renew` and `release` on top of asyncpg. Use it with `anext_id()` in an async application that already runs asyncpg. Install: `pip install 'snowflakekit[asyncpg]'`. Import it from `snowflakekit.providers.asyncpg`. A generator with an async provider must use `astart()`, `anext_id()` and `aclose()`; the sync methods raise `TypeError`. Psycopg and asyncpg providers can share a table and namespace.
+The same table and lease semantics as `PostgresProvider`, but with coroutine `acquire`, `renew` and `release` on top of asyncpg. Use it with `anext_id()` in an async application that already runs asyncpg. Install: `pip install 'snowflakekit[asyncpg]'`. Import it from `snowflakekit.providers.asyncpg`. A generator with an async provider must use `astart()`, `anext_id()` and `aclose()`; the sync methods raise `TypeError`. Psycopg and asyncpg providers can share a table and namespace. A provider built on a `pool` raises `ProviderError` in a forked child; create a new pool there or pass `dsn`.
 
 ### `RedisProvider` and `AsyncRedisProvider`
 
@@ -202,7 +206,11 @@ async_gen = SnowflakeGenerator(
 )
 ```
 
-Install: `pip install 'snowflakekit[redis]'`. Limits: namespaces must not contain `{` or `}` (they are Redis Cluster hash tags, which keep all keys of a namespace on one node). When the table is nearly full an acquire costs O(capacity) inside Redis. Redis is not a consensus system: a failover to a replica that missed the write, or an operator deleting a key, can free a slot while its holder still believes it owns it (see the residual window in [clock, fork and fencing](clock-fork-fencing.md)).
+Install: `pip install 'snowflakekit[redis]'`. Limits: namespaces must not contain `{` or `}` (they are Redis Cluster hash tags, which keep all keys of a namespace on one node). When the table is nearly full an acquire costs O(capacity) inside Redis. Redis is not a consensus system: a failover to a replica that missed the write, or an operator deleting a key, can free a slot while its holder still believes it owns it (see the residual window in [clock, fork and fencing](clock-fork-fencing.md)). Known limits:
+
+- Redis decides expiry on its own clock. A server clock step forward (or a large `TIME` jump after a restart) can expire keys early; keep the Redis host on NTP with slewing.
+- Dragonfly runs the scripts only with `--default_lua_flags=allow-undeclared-keys`, because the acquire script touches slot keys it builds itself.
+- During a Redis Cluster slot migration a script can fail with `MOVED`, `ASK` or `TRYAGAIN`. The provider raises `ProviderError`; the generator keeps its lease until the fence and the heartbeat retries.
 
 ### `ZooKeeperProvider`
 
@@ -219,7 +227,7 @@ client.start()
 gen = SnowflakeGenerator(SnowflakeConfig(), worker_ids=ZooKeeperProvider(client))
 ```
 
-Install: `pip install 'snowflakekit[zookeeper]'`. Limits: use one provider per client (one client is one session). Keep the session timeout at or below 40 s; a larger value gets `InsecureWorkerIdWarning`, because the server may clamp it lower than the generator assumes. Beyond the time deadline, the provider also stops IDs the moment the connection is suspended or the session is lost.
+Install: `pip install 'snowflakekit[zookeeper]'`. Limits: use one provider per client (one client is one session). The server clamps the requested session timeout to its `maxSessionTimeout` (40 s by default) and kazoo does not report the negotiated value, so the provider takes `ttl_s = min(client timeout, max_session_timeout_s)`. If your server's `maxSessionTimeout` is not 40 s, pass it as `max_session_timeout_s=`; keep the server's value at or above the client timeout. A client timeout above `max_session_timeout_s` gets `InsecureWorkerIdWarning`. Read-only clients (`KazooClient(read_only=True)`) are rejected with `ConfigError`, since a read-only server cannot create the ephemeral znodes. Beyond the time deadline, the provider also stops IDs the moment the connection is suspended or the session is lost.
 
 ### `EtcdProvider`
 

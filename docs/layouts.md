@@ -49,7 +49,7 @@ number (`js_safe_until`).
 | `twitter` | 41 time, 5 node, 5 worker, 12 seq | 63 | yes | 2010-11-04 (Twitter) | 2080-07-10 | 4,096,000 |
 | `sonyflake` | 39 time (10 ms), 8 seq, 16 node | 63 | yes | 2025-01-01 | 2199-03-19 | 25,600 |
 | `discord` | 42 time, 5 node, 5 worker, 12 seq | 64 | no | 2015-01-01 (Discord) | 2154-05-15 | 4,096,000 |
-| `instagram` | 41 time, 13 node, 10 seq | 64 | no | none, pass `epoch_ms` | epoch + 69.7 years | 1,024,000 |
+| `instagram` | 41 time, 13 node, 10 seq | 64 | no | 2011-08-24 (Instagram) | 2081-04-30 | 1,024,000 |
 | `mastodon` | 48 time, 16 seq | 64 | no | 1970-01-01 | year 9999 and beyond | 65,536,000 |
 | `js_safe` | 41 time, 4 worker, 8 seq | 53 | yes | 2024-08-10 | 2094-04-17 | 256,000 |
 | `bits32` | 21 time (1 s), 3 worker, 8 seq | 32 | yes | none, pass `epoch_ms` | epoch + 24 days | 256 |
@@ -59,8 +59,14 @@ number (`js_safe_until`).
 Notes on the table.
 
 - `bits32` is for demos. A 24-day lifespan is not enough for real data.
+- `sonyflake` defaults to Sonyflake v2's epoch (2025-01-01); for IDs from sony/sonyflake v1
+  pass `epoch_ms=SONYFLAKE_V1_EPOCH_MS` (2014-09-01). Both constants are in
+  `snowflakekit.presets`.
+- `instagram` defaults to `INSTAGRAM_EPOCH_MS` (2011-08-24 21:07:01.721 UTC), which decodes
+  public Instagram IDs. Its IDs set the sign bit after about 34.8 years (2046-06-27 with that
+  epoch), so a signed `BIGINT` column holds them only until then.
 - Layouts wider than 63 bits are unsigned (`signed=False`). Their IDs pass `2**63 - 1` at
-  some point (Discord: 2084-09-06) and then no longer fit a signed `BIGINT`. Use
+  some point (Discord: 2084-09-06, Instagram: 2046-06-27) and then no longer fit a signed `BIGINT`. Use
   `Numeric(20)` or an unsigned column, or pick a 63-bit layout.
 - `bits96` does not fit 64 bits at all. Store it as text or bytes.
 - The end dates depend on the epoch. They are what `describe()` reports with the default
@@ -69,7 +75,7 @@ Notes on the table.
 ```python
 from snowflakekit import SnowflakeGenerator, presets
 
-# Presets without a default epoch need one.
+# Every preset takes epoch_ms; bits32 has no default and needs one.
 config = presets.instagram(epoch_ms=1735689600000, node_id=7)
 report = config.describe()
 print(report.end_of_life.date(), report.int64_safe_until)
@@ -81,6 +87,17 @@ print(gen.next_id())
 config = presets.get_preset("js_safe", worker_id=3)
 assert config.describe().js_safe
 assert gen.config.signed is False
+```
+
+IDs minted by sony/sonyflake v1 need the v1 epoch:
+
+```python
+import snowflakekit
+from snowflakekit import presets
+
+v1_id = 487328464240836615  # (t - epoch) // 10 << 24 | seq << 16 | machine
+info = snowflakekit.parse(v1_id, preset="sonyflake", epoch_ms=presets.SONYFLAKE_V1_EPOCH_MS)
+assert (info.timestamp_ms, info.sequence, info.node_id) == (1700000000000, 3, 7)
 ```
 
 Preset names are in `presets.PRESETS`. `get_preset` is case-insensitive and raises
@@ -168,6 +185,19 @@ try:
 except TypeError as exc:
     print(exc)
 ```
+
+`parse(value, preset=..., epoch_ms=...)` overrides the preset's epoch. A preset without a
+default epoch (`bits32`) raises `ConfigError` when `epoch_ms` is missing.
+
+### Epochs that are not a multiple of the time unit
+
+snowflakekit counts time units from the epoch: `time = (t - epoch_ms) // time_unit_ms`, and
+decodes `timestamp_ms = epoch_ms + time * time_unit_ms`. Sonyflake counts from Unix time
+instead: `time = t // unit - epoch // unit`. When `epoch_ms % time_unit_ms` is 0 (true for
+both Sonyflake epochs and for every preset default) the two agree. When it is not, decoded
+times differ from Sonyflake's by `epoch_ms % time_unit_ms` ms, and an ID can land one unit
+apart. To decode IDs from another Sonyflake implementation, use an epoch that is a multiple
+of the time unit.
 
 Store the layout name and `epoch_ms` with the data (or in one shared config module), and
 never change either after IDs exist.
