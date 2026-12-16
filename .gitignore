@@ -494,3 +494,6 @@ fabric.properties
 
 # Local planning notes
 *.local.md
+
+# Sprint worktrees
+.worktrees/
