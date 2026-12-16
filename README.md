@@ -103,7 +103,7 @@ generator = SnowflakeGenerator(config=config)
 
 ```python
 from snowflakekit import SnowflakeGenerator, SnowflakeConfig
-    
+
 config = SnowflakeConfig(
     epoch=1609459200000,
     node_id=1,

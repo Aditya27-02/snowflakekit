@@ -135,14 +135,6 @@ def test_settings_without_pydantic_raises_missing_extra(
         _ = snowflakekit.SnowflakeOptions
 
 
-# -- stubs raise NotImplementedError with their sprint id --------------------
-
-
-def test_stub_names_owner_sprint() -> None:
-    with pytest.raises(NotImplementedError, match=r"S2\.01"):
-        snowflakekit.SnowflakeGenerator()
-
-
 # -- exceptions --------------------------------------------------------------
 
 
@@ -355,10 +347,12 @@ def test_make_lease_holder_provider_uses_lease_manager(fake_clock: FakeClock) ->
         def release(self, lease: Lease, last_timestamp_ms: int) -> None:
             return None
 
-    # LeaseManager is S2.03; until then building one raises its stub error.
-    with pytest.raises(NotImplementedError, match=r"S2\.03"):
-        make_lease_holder(Leasing(), SnowflakeConfig(), fake_clock)
-    assert LeaseManager is not None
+    holder, static = make_lease_holder(Leasing(), SnowflakeConfig(), fake_clock)
+    try:
+        assert static is False
+        assert isinstance(holder, LeaseManager)
+    finally:
+        holder.close()
 
 
 # -- clocks --------------------------------------------------------------------

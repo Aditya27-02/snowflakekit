@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
+import atexit
+import contextlib
+import threading
+import warnings
+import weakref
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
-from ..providers.base import Lease, WorkerIdProvider, WorkerIds, as_provider
+from ..errors import LeaseExpiredError, LeaseLostError
+from ..providers.base import (
+    Lease,
+    WorkerIdProvider,
+    WorkerIds,
+    as_provider,
+    is_async_provider,
+)
 
 if TYPE_CHECKING:
     from ..core.config import SnowflakeConfig
@@ -105,15 +118,100 @@ class StaticLeaseManager:
         return 1, 0
 
 
+class _Current:
+    """One installed lease plus its fence and heartbeat timing (immutable).
+
+    The manager swaps the whole object in one assignment, so :meth:`LeaseManager.peek`
+    always sees a consistent lease/deadline pair without taking a lock.
+    """
+
+    __slots__ = ("fence_at", "lease", "renew_every", "renewed_at")
+
+    def __init__(self, lease: Lease, obtained_at: float) -> None:
+        self.lease = lease
+        self.renewed_at = obtained_at
+        if lease.expires_at is None:
+            self.fence_at: float | None = None
+            self.renew_every: float | None = None
+        else:
+            ttl = lease.ttl_s
+            if ttl is None:
+                ttl = max(lease.expires_at - obtained_at, 0.0)
+            self.fence_at = lease.expires_at - ttl / 5
+            self.renew_every = ttl / 3
+
+
+_live_managers: weakref.WeakSet[LeaseManager] = weakref.WeakSet()
+
+
+def _close_all_at_exit() -> None:
+    """Release every live manager's lease at interpreter exit (best effort)."""
+    for manager in list(_live_managers):
+        with contextlib.suppress(Exception):
+            manager.close()
+
+
+atexit.register(_close_all_at_exit)
+
+
+def _heartbeat_thread(
+    ref: weakref.ReferenceType[LeaseManager], stop: threading.Event
+) -> None:
+    """Heartbeat loop of a sync provider; holds only a weak reference."""
+    while not stop.is_set():
+        manager = ref()
+        if manager is None:
+            return
+        try:
+            ok = manager._tick()
+        except Exception:
+            ok = False
+        wait = manager._heartbeat_wait(ok)
+        del manager
+        if stop.wait(wait):
+            return
+
+
+async def _heartbeat_task(ref: weakref.ReferenceType[LeaseManager]) -> None:
+    """Heartbeat loop of an async provider; holds only a weak reference."""
+    while True:
+        manager = ref()
+        if manager is None or manager._closed:
+            return
+        try:
+            ok = await manager._atick()
+        except Exception:
+            ok = False
+        wait = manager._heartbeat_wait(ok)
+        del manager
+        await asyncio.sleep(wait)
+
+
 class LeaseManager:
     """Heartbeat and self-fencing lease engine for expiring providers.
+
+    Self-fencing: :meth:`peek` stops handing out the lease ``ttl_s / 5``
+    seconds before its local deadline (``Lease.expires_at``, measured on
+    ``clock.monotonic()`` and never later than the backend's deadline). So the
+    generator stops issuing IDs before another process can take the slot, even
+    if every renewal fails.
+
+    The heartbeat renews every ``ttl_s / 3``. For a sync provider it is a
+    daemon thread; for an async provider it is an asyncio task created by
+    :meth:`aensure`. It starts after the first successful acquire of an
+    expiring lease, never when ``heartbeat=False``, and holds only a weak
+    reference to the manager. A failed renewal keeps the old lease (it still
+    fences at its deadline); a :class:`~snowflakekit.errors.LeaseLostError`
+    drops it at once.
 
     Args:
         provider: The worker-ID provider.
         config: The generator's config.
         clock: Clock for deadlines and heartbeat timing.
         heartbeat: Start a background heartbeat after the first acquire.
-        on_renew_failure: Called with the error of each failed renewal.
+        on_renew_failure: Called with the error of each failed renewal,
+            outside the manager's lock. Errors it raises are turned into a
+            ``RuntimeWarning``.
     """
 
     def __init__(
@@ -125,52 +223,404 @@ class LeaseManager:
         heartbeat: bool = True,
         on_renew_failure: Callable[[BaseException], None] | None = None,
     ) -> None:
-        raise NotImplementedError("S2.03")
+        self._provider = provider
+        self._config = config
+        self._clock = clock
+        self._heartbeat = heartbeat
+        self._on_renew_failure = on_renew_failure
+        self._is_async = is_async_provider(provider)
+        self._cur: _Current | None = None
+        self._generation = 0
+        self._last_ts = -1
+        self._acquisitions = 0
+        self._renew_failures = 0
+        self._closed = False
+        self._interval: float = 1.0
+        self._lock = threading.Lock()
+        self._alock: asyncio.Lock | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._task: asyncio.Task[None] | None = None
+        _live_managers.add(self)
+
+    def __repr__(self) -> str:
+        return (
+            f"LeaseManager(provider={self._provider!r}, "
+            f"generation={self._generation}, closed={self._closed})"
+        )
 
     @property
     def generation(self) -> int:
         """Incremented every time a new lease is installed."""
-        raise NotImplementedError("S2.03")
+        return self._generation
 
     def peek(self) -> Lease | None:
-        """Return the lease if outside the fence margin; no I/O."""
-        raise NotImplementedError("S2.03")
+        """Return the lease if outside the fence margin; no I/O.
 
-    def ensure(self) -> Lease:
-        """Return a usable lease, acquiring or renewing as needed."""
-        raise NotImplementedError("S2.03")
-
-    async def aensure(self) -> Lease:
-        """Async :meth:`ensure`."""
-        raise NotImplementedError("S2.03")
+        Returns:
+            The lease, or None if there is none, the manager is closed, or
+            ``clock.monotonic() >= expires_at - ttl_s / 5``.
+        """
+        cur = self._cur
+        if cur is None:
+            return None
+        if cur.fence_at is None or self._clock.monotonic() < cur.fence_at:
+            return cur.lease
+        return None
 
     def note_issued(self, timestamp_ms: int) -> None:
-        """Record the time of an issued ID."""
-        raise NotImplementedError("S2.03")
-
-    def tick(self) -> None:
-        """Run one heartbeat step (sync provider)."""
-        raise NotImplementedError("S2.03")
-
-    async def atick(self) -> None:
-        """Run one heartbeat step (async provider)."""
-        raise NotImplementedError("S2.03")
-
-    def after_fork_in_child(self) -> None:
-        """Drop the lease without releasing it and reset locks."""
-        raise NotImplementedError("S2.03")
-
-    def close(self) -> None:
-        """Stop the heartbeat and release the lease; idempotent."""
-        raise NotImplementedError("S2.03")
-
-    async def aclose(self) -> None:
-        """Async :meth:`close`."""
-        raise NotImplementedError("S2.03")
+        """Record the time of an issued ID (O(1); no lock, no I/O)."""
+        if timestamp_ms > self._last_ts:
+            self._last_ts = timestamp_ms
 
     def stats(self) -> tuple[int, int]:
         """Return ``(acquisitions, renew_failures)``."""
-        raise NotImplementedError("S2.03")
+        return self._acquisitions, self._renew_failures
+
+    # -- shared helpers ------------------------------------------------------
+
+    def _backend_ts(self) -> int:
+        """Last timestamp to store on renew/release (never negative)."""
+        return max(self._last_ts, 0)
+
+    def _install(self, lease: Lease, obtained_at: float, *, new: bool) -> None:
+        """Install ``lease`` (caller holds the lock)."""
+        if new:
+            self._generation += 1
+            self._acquisitions += 1
+        if lease.last_timestamp_ms is not None:
+            self.note_issued(lease.last_timestamp_ms)
+        cur = _Current(lease, obtained_at)
+        if cur.renew_every is not None and cur.renew_every > 0:
+            self._interval = cur.renew_every
+        self._cur = cur
+
+    def _fenced_lease(self) -> Lease | None:
+        """Like :meth:`peek` but also None when closed."""
+        return None if self._closed else self.peek()
+
+    def _report_failure(self, error: BaseException) -> None:
+        """Call ``on_renew_failure`` (caller holds no lock)."""
+        if self._on_renew_failure is None:
+            return
+        try:
+            self._on_renew_failure(error)
+        except Exception as exc:
+            warnings.warn(
+                f"on_renew_failure raised {exc!r}", RuntimeWarning, stacklevel=2
+            )
+
+    def _heartbeat_wait(self, ok: bool) -> float:
+        """Seconds until the next heartbeat step; retry sooner after a failure."""
+        return self._interval if ok else self._interval / 4
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("LeaseManager is closed")
+
+    # -- sync path -----------------------------------------------------------
+
+    def ensure(self) -> Lease:
+        """Return a usable lease, acquiring or renewing as needed.
+
+        Serialised by an internal lock; threads that wait reuse the result.
+
+        Raises:
+            LeaseExpiredError: The lease is in its fence window and the renew
+                failed, or the new lease arrived already fenced (slow backend).
+            NoWorkerIdAvailableError: Every slot is held.
+            ProviderError: The acquire failed.
+            TypeError: The provider is async; use :meth:`aensure`.
+            RuntimeError: The manager is closed.
+        """
+        if self._is_async:
+            raise TypeError("async worker-ID provider: use aensure()")
+        provider = cast("WorkerIdProvider", self._provider)
+        failure: BaseException | None = None
+        try:
+            with self._lock:
+                self._check_open()
+                lease = self.peek()
+                if lease is not None:
+                    return lease
+                cur = self._cur
+                if cur is not None:
+                    before = self._clock.monotonic()
+                    try:
+                        renewed = provider.renew(cur.lease, self._backend_ts())
+                    except LeaseLostError as exc:
+                        self._renew_failures += 1
+                        failure = exc
+                        self._cur = None
+                    except Exception as exc:
+                        self._renew_failures += 1
+                        failure = exc
+                        raise LeaseExpiredError(
+                            "worker-ID lease is fenced and its renewal failed; "
+                            "no IDs until the backend answers"
+                        ) from exc
+                    else:
+                        self._install(renewed, before, new=False)
+                        return self._checked()
+                before = self._clock.monotonic()
+                acquired = provider.acquire(self._config)
+                self._install(acquired, before, new=True)
+                self._start_thread()
+                return self._checked()
+        finally:
+            if failure is not None:
+                self._report_failure(failure)
+
+    def _checked(self) -> Lease:
+        """Return the installed lease, or raise if it is already fenced."""
+        lease = self.peek()
+        if lease is None:
+            raise LeaseExpiredError(
+                "worker-ID lease arrived inside its fence window "
+                "(backend too slow for ttl_s)"
+            )
+        return lease
+
+    def _start_thread(self) -> None:
+        """Start the heartbeat thread once (caller holds the lock)."""
+        cur = self._cur
+        if (
+            not self._heartbeat
+            or self._thread is not None
+            or self._closed
+            or cur is None
+            or cur.renew_every is None
+        ):
+            return
+        thread = threading.Thread(
+            target=_heartbeat_thread,
+            args=(weakref.ref(self), self._stop),
+            name="snowflakekit-lease-heartbeat",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+
+    def tick(self) -> None:
+        """Run one heartbeat step (sync provider).
+
+        Renews if ``ttl_s / 3`` has passed since the last renewal. A failure
+        is counted and reported to ``on_renew_failure``; the old lease is kept
+        (it fences at its deadline), except on ``LeaseLostError``, which drops
+        it at once.
+
+        Raises:
+            TypeError: The provider is async; use :meth:`atick`.
+        """
+        if self._is_async:
+            raise TypeError("async worker-ID provider: use atick()")
+        self._tick()
+
+    def _tick(self) -> bool:
+        """One heartbeat step; return False if a renewal failed."""
+        provider = cast("WorkerIdProvider", self._provider)
+        failure: BaseException | None = None
+        with self._lock:
+            cur = self._cur
+            if self._closed or cur is None or cur.renew_every is None:
+                return True
+            before = self._clock.monotonic()
+            if before < cur.renewed_at + cur.renew_every:
+                return True
+            try:
+                renewed = provider.renew(cur.lease, self._backend_ts())
+            except LeaseLostError as exc:
+                self._renew_failures += 1
+                self._cur = None
+                failure = exc
+            except Exception as exc:
+                self._renew_failures += 1
+                failure = exc
+            else:
+                self._install(renewed, before, new=False)
+        if failure is not None:
+            self._report_failure(failure)
+            return False
+        return True
+
+    def close(self) -> None:
+        """Stop the heartbeat and release the lease; idempotent.
+
+        Waits for an in-flight renewal to finish, then releases with the last
+        noted timestamp.
+
+        Raises:
+            RuntimeError: Called inside a running event loop with an async
+                provider holding a lease; use :meth:`aclose`.
+        """
+        if self._is_async and self._cur is not None:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                raise RuntimeError("async worker-ID provider: use aclose()")
+        with self._lock:
+            self._closed = True
+            thread = self._thread
+            self._thread = None
+            task = self._task
+            self._task = None
+        self._stop.set()
+        if task is not None:
+            task.cancel()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+        with self._lock:
+            cur = self._cur
+            self._cur = None
+        _live_managers.discard(self)
+        if cur is None:
+            return
+        if self._is_async:
+            aprovider = cast("AsyncWorkerIdProvider", self._provider)
+            asyncio.run(aprovider.release(cur.lease, self._backend_ts()))
+        else:
+            cast("WorkerIdProvider", self._provider).release(
+                cur.lease, self._backend_ts()
+            )
+
+    def after_fork_in_child(self) -> None:
+        """Drop the lease without releasing it and reset locks.
+
+        The parent still owns the lease. The heartbeat thread or task does not
+        exist in the child, so it is forgotten; the next :meth:`ensure`
+        acquires a new lease (generation + 1) and starts a new heartbeat.
+        """
+        self._lock = threading.Lock()
+        self._alock = None
+        self._stop = threading.Event()
+        self._thread = None
+        self._task = None
+        self._cur = None
+
+    # -- async path ----------------------------------------------------------
+
+    def _async_lock(self) -> asyncio.Lock:
+        if self._alock is None:
+            self._alock = asyncio.Lock()
+        return self._alock
+
+    async def aensure(self) -> Lease:
+        """Async :meth:`ensure`; a sync provider runs in a worker thread.
+
+        Raises:
+            LeaseExpiredError: As for :meth:`ensure`.
+            NoWorkerIdAvailableError: Every slot is held.
+            ProviderError: The acquire failed.
+            RuntimeError: The manager is closed.
+        """
+        if not self._is_async:
+            return await asyncio.to_thread(self.ensure)
+        provider = cast("AsyncWorkerIdProvider", self._provider)
+        failure: BaseException | None = None
+        try:
+            async with self._async_lock():
+                self._check_open()
+                lease = self.peek()
+                if lease is not None:
+                    return lease
+                cur = self._cur
+                if cur is not None:
+                    before = self._clock.monotonic()
+                    try:
+                        renewed = await provider.renew(cur.lease, self._backend_ts())
+                    except LeaseLostError as exc:
+                        self._renew_failures += 1
+                        failure = exc
+                        self._cur = None
+                    except Exception as exc:
+                        self._renew_failures += 1
+                        failure = exc
+                        raise LeaseExpiredError(
+                            "worker-ID lease is fenced and its renewal failed; "
+                            "no IDs until the backend answers"
+                        ) from exc
+                    else:
+                        self._install(renewed, before, new=False)
+                        return self._checked()
+                before = self._clock.monotonic()
+                acquired = await provider.acquire(self._config)
+                self._install(acquired, before, new=True)
+                self._start_task()
+                return self._checked()
+        finally:
+            if failure is not None:
+                self._report_failure(failure)
+
+    def _start_task(self) -> None:
+        """Start the heartbeat task once (caller holds the async lock)."""
+        cur = self._cur
+        if (
+            not self._heartbeat
+            or self._task is not None
+            or self._closed
+            or cur is None
+            or cur.renew_every is None
+        ):
+            return
+        self._task = asyncio.get_running_loop().create_task(
+            _heartbeat_task(weakref.ref(self)), name="snowflakekit-lease-heartbeat"
+        )
+
+    async def atick(self) -> None:
+        """Async :meth:`tick`; a sync provider runs in a worker thread."""
+        if not self._is_async:
+            await asyncio.to_thread(self._tick)
+            return
+        await self._atick()
+
+    async def _atick(self) -> bool:
+        """One async heartbeat step; return False if a renewal failed."""
+        provider = cast("AsyncWorkerIdProvider", self._provider)
+        failure: BaseException | None = None
+        async with self._async_lock():
+            cur = self._cur
+            if self._closed or cur is None or cur.renew_every is None:
+                return True
+            before = self._clock.monotonic()
+            if before < cur.renewed_at + cur.renew_every:
+                return True
+            try:
+                renewed = await provider.renew(cur.lease, self._backend_ts())
+            except LeaseLostError as exc:
+                self._renew_failures += 1
+                self._cur = None
+                failure = exc
+            except Exception as exc:
+                self._renew_failures += 1
+                failure = exc
+            else:
+                self._install(renewed, before, new=False)
+        if failure is not None:
+            self._report_failure(failure)
+            return False
+        return True
+
+    async def aclose(self) -> None:
+        """Async :meth:`close`; a sync provider runs in a worker thread."""
+        if not self._is_async:
+            await asyncio.to_thread(self.close)
+            return
+        self._closed = True
+        self._stop.set()
+        task = self._task
+        self._task = None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.wait({task})
+        async with self._async_lock():
+            cur = self._cur
+            self._cur = None
+        _live_managers.discard(self)
+        if cur is not None:
+            aprovider = cast("AsyncWorkerIdProvider", self._provider)
+            await aprovider.release(cur.lease, self._backend_ts())
 
 
 def make_lease_holder(

@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help install test test-integration lint sprint services-up services-down build check clean publish-test publish release
+.PHONY: help install hooks test test-integration lint sprint services-up services-down build check clean publish-test publish release
 
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
 COMPOSE := docker compose -f compose.test.yml
@@ -9,6 +9,9 @@ help: ## Show available targets
 
 install: ## Create .venv and install the package with all extras and dev dependencies
 	uv sync --all-extras
+
+hooks: ## Install the git pre-commit hooks
+	uv run pre-commit install
 
 test: ## Run the unit test suite (integration tests are deselected)
 	uv run pytest

@@ -23,7 +23,7 @@ Decisions I made in this plan (flag any you disagree with):
 1. `SnowflakeConfig`'s segment-order field is named **`order`**, not `layout`, because `.layout` is the property that returns the `Layout` object.
 2. Layouts wider than 63 bits must set `signed=False`. That affects the `discord()`, `instagram()` and `mastodon()` presets (64 bits each). `LayoutReport.int64_safe_until` shows when their IDs pass 2^63−1 (Discord: 2084-09-06).
 3. `instagram()` and `bits32()` have no default epoch, so the caller must pass `epoch_ms`. `bits32` has a ~24-day lifespan and is for demos only.
-4. Static IDs (ints, tuples, `() -> int` callables, `EnvProvider`, `HostnameHashProvider`) are **not** re-acquired after `fork()`. The child raises `ForkedGeneratorError`. Only lease providers (slots, SQL, registries) re-acquire. Re-reading an env var or the hostname in the child would return the parent's ID again, so `as_provider` classifies those two providers as static.
+4. Static IDs (ints, tuples, `() -> int` callables, `EnvProvider`, `HostnameHashProvider`, `K8sOrdinalProvider`, `PrivateIPProvider`, and a `CompositeProvider` whose `is_static` is True because both parts are static) are **not** re-acquired after `fork()`. The child raises `ForkedGeneratorError`. Only lease providers (slots, SQL, registries, and composites with at least one lease part) re-acquire. Re-reading an env var, the hostname, the pod ordinal or the host's IP in the child would return the parent's ID again, so `as_provider` classifies those providers as static (S2.10).
 5. Under the `logical` policy, sequence exhaustion borrows up to `max_backwards_ms` of future time and then **waits**. It raises only when the clock goes backwards beyond the bound.
 6. New in 1.0: a `[mysql]` extra (same SQL lease engine as Postgres) and a `[zookeeper]` extra (`kazoo`). Consul moves to "after 1.0" and gets a docs recipe for a custom provider.
 7. The generic SQL lease engine (stdlib DB-API, with a SQLite dialect) goes in Batch 2. It needs only the provider protocol, and SQLite gives the lease logic real tests with no infrastructure.
@@ -43,11 +43,11 @@ Decisions I made in this plan (flag any you disagree with):
 | 1 Core pieces | S1.01–S1.10, then S1.11 | 10, then 1 | All merged; `make test` + `make lint` green after S1.11 |
 | 2 Generator + core providers | S2.01–S2.09, then S2.10 | 9, then 1 | Same, plus `make test` green 3× in a row (flake check) |
 | 3 Integration + extras providers | S3.01–S3.07, then S3.08 | 7, then 1 | Same, plus `make test-integration` green against `compose.test.yml` (owner runs it locally once) |
-| 4 Tools, docs, CI, release plumbing | S4.01–S4.09 | 9 | CI workflow green on the PR into `feat/v1`; README/CHANGELOG reviewed by owner |
+| 4 Tools, docs, CI, release plumbing | S4.01–S4.11 | 11 | CI workflow green on the PR into `feat/v1`; README/CHANGELOG reviewed by owner |
 | 5 Reviews, fixes, release gate | S5.01–S5.05 → S5.11–S5.15 → S5.20 | 5 → ≤5 → 1 | Every review finding is fixed or waived by the owner; S5.20 checklist done; owner tags `v1.0.0` |
 | 6 Benchmarks | S6.01, S6.02 | 2 | Comparison table published in `docs/benchmarks.md`; regression job green on `main` |
 
-Totals: **53 sprints** (2 + 11 + 10 + 8 + 9 + 11 + 2; Batch 5 counts all 5 fix slots, some may be skipped).
+Totals: **55 sprints** (2 + 11 + 10 + 8 + 11 + 11 + 2; Batch 5 counts all 5 fix slots, some may be skipped).
 Opus sprints are listed in §K.
 
 ---
@@ -110,7 +110,7 @@ snowflakekit/
     layout.py        Segment, Layout                                          [S0.02 arithmetic, S1.01 validation]
     report.py        LayoutReport, build_report                               [S1.02]
     config.py        DEFAULT_EPOCH_MS, SnowflakeConfig                         [S0.02 core, S1.03 validation]
-    info.py          SnowflakeInfo, parse, compose                             [S0.02 core, S1.07]
+    info.py          SnowflakeID (NewType), SnowflakeInfo, parse, compose      [S0.02 core, S1.07, S2.10]
     sources.py       from_env, from_mapping                 [S1.05]
   runtime/           ID generation machinery (internal)
     __init__.py      (docstring only)
@@ -137,8 +137,10 @@ snowflakekit/
     etcd.py          EtcdProvider                             [etcd]           [S3.06]
   integrations/      optional third-party integrations
     __init__.py      (docstring only)
-    pydantic.py      SnowflakeId annotated type             [pydantic]       [S4.02]
+    pydantic.py      SnowflakeIDStr annotated type          [pydantic]       [S4.02]
     sqlalchemy.py    snowflake_column helpers              [sqlalchemy]     [S4.03]
+    django.py        SnowflakeField (BigIntegerField)      [django]         [S4.10]
+    tortoise.py      SnowflakeField (BigIntField)          [tortoise]       [S4.11]
   testing/           public test helpers (__init__ re-exports the public names)
     __init__.py      FakeClock, MemoryRegistry, MemoryProvider, provider_conformance, aprovider_conformance
     clock.py         FakeClock                                                 [B0 final]
@@ -150,12 +152,12 @@ tests/
   core/              tests for snowflakekit/core (test_core_arithmetic, test_layout_validation, test_report, test_config, test_info, test_sources)
   runtime/           tests for snowflakekit/runtime (test_clock, test_sequencer, test_generator*, test_fork_registry, test_lease_manager, test_failover, test_fork_e2e)
   providers/         provider tests, one file per owning sprint
-  integrations/      test_pydantic.py, test_sqlalchemy.py
+  integrations/      test_pydantic.py, test_sqlalchemy.py, test_django.py, test_tortoise.py
   testing/           test_testing.py
   (top level)        test_contracts, test_encoding, test_presets, test_settings, test_cli, test_docs_examples, test_integration_b*.py, golden_vectors.json
   each subdirectory has an empty __init__.py; pytest rootdir is the repo root
 docs/                plain Markdown guides (S4.04, S4.05, S4.06)
-examples/            fastapi_app.py, sqlalchemy_app.py (S4.02, S4.03)
+examples/            fastapi_app.py, sqlalchemy_app.py, django_models.py, tortoise_app.py (S4.02, S4.03, S4.10, S4.11)
 compose.test.yml     redis, postgres, mysql, zookeeper, etcd for integration tests (B0)
 ```
 
@@ -174,7 +176,7 @@ __version__: str  # importlib.metadata.version("snowflakekit")
 from .config import DEFAULT_EPOCH_MS, SnowflakeConfig
 from .layout import Layout, Segment
 from .report import LayoutReport
-from .info import SnowflakeInfo, parse
+from .info import SnowflakeID, SnowflakeInfo, parse   # SnowflakeID = NewType("SnowflakeID", int)
 from .generator import SnowflakeGenerator
 from .stats import GeneratorStats
 from .clock import Clock, SystemClock, MonotonicClock
@@ -334,9 +336,11 @@ def get_preset(name: str, **overrides: int | str) -> SnowflakeConfig  # B0 impl:
 ### C.7 `core/info.py`
 
 ```python
+SnowflakeID = NewType("SnowflakeID", int)   # S2.10; public as snowflakekit.SnowflakeID; a plain int at runtime
+
 @dataclass(frozen=True, slots=True)
 class SnowflakeInfo:
-    id: int
+    id: SnowflakeID
     timestamp_ms: int          # Unix ms at the start of the ID's time unit
     node_id: int
     worker_id: int
@@ -454,7 +458,9 @@ class CallableProvider:                              # wraps () -> int | tuple[i
 WorkerIds = int | tuple[int, int] | Callable[[], int | tuple[int, int]] | WorkerIdProvider | AsyncWorkerIdProvider | None
 def as_provider(worker_ids: WorkerIds, config: SnowflakeConfig) -> tuple[WorkerIdProvider | AsyncWorkerIdProvider, bool]
     # returns (provider, is_static). None -> StaticProvider(config.node_id, config.worker_id);
-    # int/tuple/callable/StaticProvider/CallableProvider/EnvProvider/HostnameHashProvider (incl. subclasses) -> static
+    # int/tuple/callable/StaticProvider/CallableProvider/EnvProvider/HostnameHashProvider/
+    # K8sOrdinalProvider/PrivateIPProvider (incl. subclasses) -> static, and a CompositeProvider
+    # with is_static True (both parts static; lazy import of composite to avoid a cycle)
 def slot_capacity(config: SnowflakeConfig, target: SlotTarget) -> int
     # worker: max_worker_id+1; node: max_node_id+1; combined: (max_node_id+1)*(max_worker_id+1)
 def split_slot(slot: int, config: SnowflakeConfig, target: SlotTarget) -> tuple[int, int]
@@ -512,10 +518,10 @@ class SnowflakeGenerator:
     def __init__(self, config: SnowflakeConfig | None = None, *, worker_ids: WorkerIds = None,
                  clock: Clock | None = None, on_clock_skew: Callable[[int], None] | None = None) -> None
     @property config -> SnowflakeConfig; node_id -> int; worker_id -> int
-    def next_id(self) -> int
-    async def anext_id(self) -> int
-    def next_ids(self, n: int) -> list[int]
-    async def anext_ids(self, n: int) -> list[int]
+    def next_id(self) -> SnowflakeID
+    async def anext_id(self) -> SnowflakeID
+    def next_ids(self, n: int) -> list[SnowflakeID]
+    async def anext_ids(self, n: int) -> list[SnowflakeID]   # S2.10: SnowflakeID, no runtime wrapping
     def parse(self, snowflake_id: int) -> SnowflakeInfo
     def start(self) -> None; async def astart(self) -> None      # eager lease acquisition
     def close(self) -> None; async def aclose(self) -> None
@@ -532,7 +538,10 @@ class SnowflakeGenerator:
 - Extras: `settings = ["pydantic>=2.7", "pydantic-settings>=2.4"]`, `pydantic = ["pydantic>=2.7"]`,
   `redis = ["redis>=5"]`, `postgres = ["psycopg>=3.1"]`, `mysql = ["PyMySQL>=1.1"]`,
   `zookeeper = ["kazoo>=2.11"]`, `etcd = ["etcd3gw>=<latest major>"]`
-  (S0.01 checks the current version on PyPI), `sqlalchemy = ["sqlalchemy>=2.0"]`, `all = [...]`.
+  (S0.01 checks the current version on PyPI), `sqlalchemy = ["sqlalchemy>=2.0"]`,
+  `django = ["django>=4.2"]` and `tortoise = ["tortoise-orm>=<current minor>"]` (both added by the
+  already added in Batch 2), `all = [...]` (every extra).
+  mypy `ignore_missing_imports` also covers `django.*` and `tortoise.*`.
 - Dev group: pytest, pytest-asyncio, pytest-cov, hypothesis, mypy, ruff, `fakeredis[lua]`.
 - `[tool.pytest.ini_options]`: `asyncio_mode = "auto"`, markers `integration`/`posix`/`slow`,
   `addopts = "-m 'not integration'"`. Hypothesis profiles `dev` (100 examples), `ci` (500, derandomize).
@@ -816,6 +825,11 @@ Default test runs need **no** infrastructure. Every extras provider has (1) unit
 in-repo fake or fake library and (2) `@pytest.mark.integration` tests against the real service
 from `compose.test.yml`, skipped when the URL env var is unset.
 
+#### Notes from Batch 2 (S2.10)
+- (a) Fork classification (decision 4): `EnvProvider`, `HostnameHashProvider`, `K8sOrdinalProvider`, `PrivateIPProvider` and a `CompositeProvider` with `is_static` are static, so a forked child raises `ForkedGeneratorError`. In S3.07 the `env`, `k8s`, `ip` and `hostname` strategies are therefore static after fork; only `slot` re-acquires.
+- (b) `LeaseManager` is not registered with the fork registry itself: the generator registers, and its first call in the child runs `holder.after_fork_in_child()` lazily under the (replaced) generator lock. `tests/test_integration_b2.py` already covers a real fork with env/k8s/ip/composite providers and a fork while another thread holds the generator lock (static → `ForkedGeneratorError`; `SlotProvider` → new slot). S3.01 extends this and should not duplicate it.
+- (c) `next_id()`/`anext_id()` return `snowflakekit.SnowflakeID` and `next_ids()`/`anext_ids()` return `list[SnowflakeID]` (a `NewType` over `int`; no wrapping at runtime). Keep these annotations when editing `generator.py`, and do not wrap IDs in `SnowflakeID(...)` on the hot path.
+
 ### S3.01 Generator ↔ LeaseManager ↔ fork, end to end — **Opus** (reviewed in S5.01 and S5.02)
 - **Owned files:** `snowflakekit/runtime/generator.py`, `snowflakekit/runtime/lease.py`, `snowflakekit/runtime/fork.py`, `tests/runtime/test_failover.py`, `tests/runtime/test_fork_e2e.py`.
 - **Depends on:** S2.01, S2.02, S2.03, S1.10.
@@ -872,9 +886,23 @@ from `compose.test.yml`, skipped when the URL env var is unset.
 
 ---
 
-## H. Batch 4 — CLI, integrations, docs, CI, release plumbing (9 parallel)
+## H. Batch 4 — CLI, integrations, docs, CI, release plumbing (11 parallel)
 
 No integration sprint is needed: owned files are disjoint and none touch `__init__.py`.
+The core ID type is `snowflakekit.SnowflakeID` (`NewType("SnowflakeID", int)`, S2.10). Every
+Batch 4 sprint uses that name for the plain int ID; the pydantic JSON-safe type is
+`SnowflakeIDStr` (S4.02). Do not add another `SnowflakeId`/`SnowflakeID` type.
+
+**Batch 4 integration checklist (owner).** S4.10 and S4.11 do not own `pyproject.toml`, so
+the owner does these steps; owned files stay disjoint.
+- Before the batch starts: **done in Batch 2.** `pyproject.toml` already has
+  `django = ["django>=5.2"]` and `tortoise = ["tortoise-orm>=1.0"]` (in `all`), the mypy
+  overrides for `django.*`/`tortoise.*`, and `uv.lock` is updated (Django 6.1, Tortoise 1.1).
+- After merging S4.01–S4.11:
+  1. `make install`, `make test`, `make lint` green; `tests/integrations/test_django.py` and
+     `tests/integrations/test_tortoise.py` run (not skip).
+  2. `uv run pytest tests/test_docs_examples.py` green (covers `docs/dependency-injection.md`).
+  3. CI (S4.07) installs every extra in the default test job, including `django` and `tortoise`.
 
 ### S4.01 CLI — Sonnet
 - **Owned files:** `snowflakekit/cli.py`, `snowflakekit/__main__.py`, `tests/test_cli.py`.
@@ -883,7 +911,7 @@ No integration sprint is needed: owned files are disjoint and none touch `__init
 
 ### S4.02 integrations.pydantic + FastAPI example — Sonnet
 - **Owned files:** `snowflakekit/integrations/pydantic.py`, `examples/fastapi_app.py`, `tests/integrations/test_pydantic.py`.
-- **Acceptance:** `SnowflakeId = Annotated[int, ...]` accepts an int or a decimal string; rejects bool, float, negatives and non-digit strings; serialises as `str` in JSON mode and as `int` in python mode; the JSON schema is `string` with `pattern ^[0-9]+$`. The example creates the generator in the FastAPI lifespan and returns IDs as strings. Tests skip without pydantic; the example is smoke-tested with `fastapi.testclient` if fastapi is installed (skip otherwise; it is not a dependency).
+- **Acceptance:** `SnowflakeIDStr = Annotated[int, ...]` (the JSON-safe type for JS clients: an int in Python that serialises to a string in JSON; the name differs on purpose from the core `snowflakekit.SnowflakeID` NewType, which stays a plain int) accepts an int or a decimal string; rejects bool, float, negatives and non-digit strings; serialises as `str` in JSON mode and as `int` in python mode; the JSON schema is `string` with `pattern ^[0-9]+$`. The example creates the generator in the FastAPI lifespan and returns IDs as strings. Tests skip without pydantic; the example is smoke-tested with `fastapi.testclient` if fastapi is installed (skip otherwise; it is not a dependency).
 - **Verify:** `make sprint T="tests/integrations/test_pydantic.py" F="snowflakekit/integrations/pydantic.py"`.
 
 ### S4.03 integrations.sqlalchemy — Sonnet
@@ -897,8 +925,8 @@ No integration sprint is needed: owned files are disjoint and none touch `__init
 - **Verify:** `make sprint T="tests/test_docs_examples.py" F=""` (ruff/mypy on the test file only) and `make test`.
 
 ### S4.05 Markdown guides, part 2: worker IDs, fencing, integrations — Sonnet
-- **Owned files:** `docs/worker-ids.md`, `docs/clock-fork-fencing.md`, `docs/integrations.md`.
-- **Acceptance:** the same format rules as S4.04. Worker IDs: a decision table (single process / gunicorn on one host / K8s StatefulSet / K8s Deployment / autoscaling), every provider with an install line and its limits, the birthday-collision numbers, CompositeProvider (k8s + slots), a ~10-line custom provider (Consul recipe) and how fencing applies to it. Fencing: lease timeline, `ttl/3` heartbeat, `ttl/5` margin, last-timestamp handover, the residual-window assumption, clock policies, fork rules. Integrations: FastAPI, SQLAlchemy, pydantic-settings (standalone and nested).
+- **Owned files:** `docs/worker-ids.md`, `docs/clock-fork-fencing.md`, `docs/integrations.md`, `docs/dependency-injection.md`.
+- **Acceptance:** the same format rules as S4.04. Worker IDs: a decision table (single process / gunicorn on one host / K8s StatefulSet / K8s Deployment / autoscaling), every provider with an install line and its limits, the birthday-collision numbers, CompositeProvider (k8s + slots), a ~10-line custom provider (Consul recipe) and how fencing applies to it. Fencing: lease timeline, `ttl/3` heartbeat, `ttl/5` margin, last-timestamp handover, the residual-window assumption, clock policies, fork rules (static vs lease providers, decision 4). Integrations: FastAPI, SQLAlchemy, Django, Tortoise ORM, pydantic-settings (standalone and nested), and when to use `SnowflakeID` vs `SnowflakeIDStr`. `docs/dependency-injection.md` (framework-neutral recipe, no injectq dependency and no integration module): `snowflakekit.SnowflakeID` as the DI key; with injectq, an async factory registered for `SnowflakeID` that returns `await generator.anext_id()` (generator created once at startup, closed at shutdown); with FastAPI, `Depends` on an `async def new_id() -> SnowflakeID` that returns `await generator.anext_id()`. Blocks that import injectq or fastapi are tagged `python no-run`; one runnable block shows the plain-Python part (the type and the factory called directly).
 - **Verify:** after merge, `uv run pytest tests/test_docs_examples.py` (from S4.04); owner review.
 
 ### S4.06 CHANGELOG 1.0.0 and migration guide — Sonnet
@@ -920,6 +948,18 @@ No integration sprint is needed: owned files are disjoint and none touch `__init
 - **Owned files:** `README.md`.
 - **Acceptance:** positioning line; a 5-line quickstart (sync and async); a "when to use this vs `uuid.uuid7()`" paragraph; a presets table; worker-ID providers with extras; a link to each `docs/*.md` guide; the migration link; the corrected 0.1.x facts are not repeated. Badges kept. Every code block runs.
 - **Verify:** after merge, `uv run pytest tests/test_docs_examples.py`; owner review.
+
+### S4.10 integrations.django — Sonnet
+- **Owned files:** `snowflakekit/integrations/django.py`, `examples/django_models.py`, `tests/integrations/test_django.py`.
+- **Depends on:** S2.01 (`SnowflakeGenerator`), S1.05 (`SnowflakeConfig.from_env`). Extra `[django]` (`django>=5.2`; already in `pyproject.toml`).
+- **Acceptance:** `SnowflakeField(models.BigIntegerField)` with `__init__(self, *args, generator: SnowflakeGenerator | None = None, **kwargs)`. It auto-fills on insert: `pre_save(instance, add)` sets the attribute to `generator.next_id()` when `add` is true and the value is None; an explicit value is kept. Generator rules: the explicit `generator=` argument, else one lazily created module default `SnowflakeGenerator(SnowflakeConfig.from_env())`, built on first insert under a `threading.Lock` and shared by every field without `generator=`. `deconstruct()` drops `generator` so migrations never serialise it. A generator whose layout is wider than 63 bits → `ConfigError` ("does not fit BIGINT"). An async-only provider → `TypeError` at construction (Django calls `pre_save` synchronously). Without Django the import raises `MissingExtraError` with the `[django]` pip hint. Example: `class Order(models.Model): id = SnowflakeField(primary_key=True)` in `examples/django_models.py` and in the module docstring. Tests (`pytest.importorskip("django")`): minimal in-memory settings via `settings.configure(DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}, INSTALLED_APPS=[...])` + `django.setup()`, tables created with `connection.schema_editor()`; `save()`, `objects.create()` and `bulk_create()` fill `primary_key=True` IDs that are increasing and parse with the generator's config; an explicit ID is kept; a non-pk `SnowflakeField` is filled too; the default generator honours `SNOWFLAKEKIT_WORKER_ID` (monkeypatched env, default reset between tests); `deconstruct()` has no `generator`; the >63-bit layout error.
+- **Verify:** `make sprint T="tests/integrations/test_django.py" F="snowflakekit/integrations/django.py"`.
+
+### S4.11 integrations.tortoise — Sonnet
+- **Owned files:** `snowflakekit/integrations/tortoise.py`, `examples/tortoise_app.py`, `tests/integrations/test_tortoise.py`.
+- **Depends on:** S2.01, S1.05. Extra `[tortoise]` (`tortoise-orm>=1.0`; already in `pyproject.toml`).
+- **Acceptance:** `SnowflakeField(fields.BigIntField)` with the same auto-fill rules as S4.10: explicit `generator=`, else the lazily created module default from `SnowflakeConfig.from_env()` (thread-safe, created on first insert). The ID is filled on insert when the value is None (through the field's `default` callable or by overriding the value hook Tortoise calls on create; the sprint picks one and documents why). As a primary key it must not be database-generated (`generated=False`). >63-bit layout → `ConfigError`; an async-only provider → `TypeError` at construction (the default callable is sync); without tortoise-orm the import raises `MissingExtraError` with the `[tortoise]` pip hint. Example `examples/tortoise_app.py` with `id = SnowflakeField(primary_key=True)` (use the pk keyword the installed Tortoise version expects). Tests (`pytest.importorskip("tortoise")`): `Tortoise.init(db_url="sqlite://:memory:", modules={"models": [__name__]})` + `generate_schemas()`, closed after each test; `create()`, `save()` and `bulk_create()` fill increasing IDs that parse; an explicit ID is kept; the default generator honours `SNOWFLAKEKIT_WORKER_ID`; the >63-bit error.
+- **Verify:** `make sprint T="tests/integrations/test_tortoise.py" F="snowflakekit/integrations/tortoise.py"`.
 
 ---
 
@@ -969,7 +1009,7 @@ Each finding gets a failing test first, then the fix. The owner may waive findin
 | Model | Sprints |
 |---|---|
 | **Opus** | S0.01, S0.02, S1.01, S1.08, S1.10, S2.01, S2.02, S2.03, S2.07, S2.08, S3.01, S3.02, S3.03, S3.04, S3.05, S3.06, S5.01–S5.05, S5.11–S5.15 |
-| Sonnet | S1.02–S1.07, S1.09, S1.11, S2.04, S2.05, S2.06, S2.09, S2.10, S3.07, S3.08, S4.01–S4.09, S5.20, S6.01, S6.02 |
+| Sonnet | S1.02–S1.07, S1.09, S1.11, S2.04, S2.05, S2.06, S2.09, S2.10, S3.07, S3.08, S4.01–S4.11, S5.20, S6.01, S6.02 |
 | Haiku | none (the smallest items, e.g. `runtime/stats.py`, are folded into Batch 0) |
 
 Opus sprints that get an independent review (Batch 5): S1.01, S1.08, S1.10, S2.01, S2.02,
@@ -983,6 +1023,6 @@ owner at the Batch 0 gate and their format parts again in S5.05.
 - **Docs website:** a custom Astro site, planned separately (maybe in another repo). It reuses
   `docs/*.md` as content. Not part of this plan.
 - Consul provider (sessions over the HTTP API, could be stdlib-only); async etcd (`aetcd`);
-  `registry_url` in `[settings]`; Leaf-style local lease cache file; Django `SnowflakeField`;
+  `registry_url` in `[settings]`; Leaf-style local lease cache file;
   UUIDv7 mapping helper; Windows `SlotProvider` (`msvcrt.locking`); Cython/Rust speedups only
   if the Batch 6 numbers show a need.

@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass, field
+from typing import NewType
 
 from ..errors import ConfigError, DecodeError
 from ..presets import get_preset
 from .config import SnowflakeConfig
 
-__all__ = ["SnowflakeInfo", "compose", "parse", "parse_with"]
+__all__ = ["SnowflakeID", "SnowflakeInfo", "compose", "parse", "parse_with"]
+
+SnowflakeID = NewType("SnowflakeID", int)
+"""An ID issued by a generator: a plain ``int`` at runtime.
+
+A distinct type for type checkers, and a ready-made key for dependency
+injection containers (injectq, FastAPI ``Depends``, ...). ``SnowflakeID(n)``
+costs nothing at runtime: it returns ``n`` unchanged.
+"""
 
 _UNIX_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 
@@ -27,7 +36,7 @@ class SnowflakeInfo:
         config: The config the ID was decoded with.
     """
 
-    id: int
+    id: SnowflakeID
     timestamp_ms: int
     node_id: int
     worker_id: int
@@ -66,7 +75,7 @@ def parse_with(config: SnowflakeConfig, snowflake_id: int) -> SnowflakeInfo:
     """
     fields = config.layout.unpack(snowflake_id)
     return SnowflakeInfo(
-        id=snowflake_id,
+        id=SnowflakeID(snowflake_id),
         timestamp_ms=config.epoch_ms + fields["time"] * config.time_unit_ms,
         node_id=fields["node"],
         worker_id=fields["worker"],

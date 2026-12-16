@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from . import encoding, presets
 from .core.config import DEFAULT_EPOCH_MS, SnowflakeConfig
-from .core.info import SnowflakeInfo, parse
+from .core.info import SnowflakeID, SnowflakeInfo, parse
 from .core.layout import Layout, Segment
 from .core.report import LayoutReport
 from .errors import (
@@ -75,6 +75,7 @@ __all__ = [
     "SnowflakeConfig",
     "SnowflakeError",
     "SnowflakeGenerator",
+    "SnowflakeID",
     "SnowflakeInfo",
     "SnowflakeLayoutWarning",
     "SystemClock",

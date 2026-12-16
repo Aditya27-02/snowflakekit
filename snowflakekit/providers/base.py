@@ -172,8 +172,10 @@ def as_provider(
         ``(provider, is_static)``. Static IDs are never re-acquired after
         fork: a forked child raises ``ForkedGeneratorError`` instead. Ints,
         tuples, callables, :class:`StaticProvider`, :class:`CallableProvider`,
-        ``EnvProvider`` and ``HostnameHashProvider`` are static, because
-        re-reading them in the child would return the parent's IDs.
+        ``EnvProvider``, ``HostnameHashProvider``, ``K8sOrdinalProvider`` and
+        ``PrivateIPProvider`` are static, because re-reading them in the
+        child would return the parent's IDs. A ``CompositeProvider`` whose
+        ``is_static`` is True (both parts static) is static too.
 
     Raises:
         TypeError: ``worker_ids`` has an unsupported type.
@@ -192,7 +194,9 @@ def as_provider(
         return StaticProvider(worker_ids[0], worker_ids[1]), True
     if isinstance(worker_ids, StaticProvider | CallableProvider):
         return worker_ids, True
-    if isinstance(worker_ids, WorkerIdProvider) and _is_inherited(worker_ids):
+    if isinstance(worker_ids, WorkerIdProvider) and (
+        _is_inherited(worker_ids) or _is_static_composite(worker_ids)
+    ):
         return worker_ids, True
     if isinstance(worker_ids, WorkerIdProvider | AsyncWorkerIdProvider):
         return worker_ids, False
@@ -207,14 +211,27 @@ def as_provider(
 def _is_inherited(obj: object) -> bool:
     """Return True for providers whose IDs derive from process-inherited state.
 
-    ``EnvProvider`` and ``HostnameHashProvider`` read the environment or the
-    hostname, which a forked child shares with its parent, so re-acquiring in
+    ``EnvProvider``, ``HostnameHashProvider``, ``K8sOrdinalProvider`` and
+    ``PrivateIPProvider`` read the environment, the hostname or the host's IP
+    address, which a forked child shares with its parent, so re-acquiring in
     the child would hand out the parent's IDs again. They count as static.
     """
     from .env import EnvProvider
     from .hostname import HostnameHashProvider
+    from .ip import PrivateIPProvider
+    from .k8s import K8sOrdinalProvider
 
-    return isinstance(obj, EnvProvider | HostnameHashProvider)
+    return isinstance(
+        obj,
+        EnvProvider | HostnameHashProvider | K8sOrdinalProvider | PrivateIPProvider,
+    )
+
+
+def _is_static_composite(obj: object) -> bool:
+    """Return True for a ``CompositeProvider`` whose two parts are both static."""
+    from .composite import CompositeProvider  # lazy: composite imports base
+
+    return isinstance(obj, CompositeProvider) and obj.is_static
 
 
 def slot_capacity(config: SnowflakeConfig, target: SlotTarget) -> int:
