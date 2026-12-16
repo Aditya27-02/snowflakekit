@@ -160,7 +160,7 @@ security issues as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-Released under the [MIT License](LICENSE). Copyright (c) 2024-2026 Shudipto Trafder.
+Released under the [MIT License](LICENSE). Copyright (c) 2024-present Shudipto Trafder and contributors.
 
 ## Acknowledgements
 This project is inspired by Twitter's [Snowflake ID generation algorithm](https://blog.twitter.com/engineering/en_us/a/2010/announcing-snowflake). Special thanks to the contributors and open-source community.
