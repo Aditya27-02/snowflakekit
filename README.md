@@ -1,4 +1,8 @@
-# Snowflake ID Generator
+# snowflakekit
+
+[![PyPI](https://img.shields.io/pypi/v/snowflakekit.svg)](https://pypi.org/project/snowflakekit/)
+[![Python](https://img.shields.io/pypi/pyversions/snowflakekit.svg)](https://pypi.org/project/snowflakekit/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A Python library for generating unique, distributed IDs using a modified Snowflake algorithm. This library allows for easy generation of Snowflake IDs, encoding/decoding to Base62, and extracting information from the generated IDs.
 
@@ -11,7 +15,7 @@ A Python library for generating unique, distributed IDs using a modified Snowfla
 
 ## Installation
 
-You can install the library using pip after building the package:
+Install from PyPI:
 
 ```bash
 pip install snowflakekit
@@ -140,21 +144,23 @@ This will return a dictionary with the following keys:
 - `worker_id`: The ID of the worker that generated the ID.
 - `sequence`: The sequence number within the same millisecond.
 
-## License
+## Development
 
-This project is licensed under the MIT License.
+```bash
+make install   # set up .venv with dev dependencies (uses uv)
+make test      # run the tests
+make help      # list all targets
+```
 
 ## Contributing
 
-Contributions are welcome! Feel free to open an issue or submit a pull request.
+Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and the
+[Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request. Report
+security issues as described in [SECURITY.md](SECURITY.md).
 
-## Testing
+## License
 
-To run the unit tests, use the following command:
-
-```bash
-pytest
-```
+Released under the [MIT License](LICENSE). Copyright (c) 2024-2026 Shudipto Trafder.
 
 ## Acknowledgements
 This project is inspired by Twitter's [Snowflake ID generation algorithm](https://blog.twitter.com/engineering/en_us/a/2010/announcing-snowflake). Special thanks to the contributors and open-source community.
