@@ -16,6 +16,7 @@ from .config import (
     SnowflakeConfig,
 )
 from .errors import ConfigError
+from .layout import SegmentKind
 
 __all__ = [
     "DISCORD_EPOCH_MS",
@@ -47,6 +48,45 @@ PresetName = Literal[
     "bits96",
 ]
 
+_TNWS: tuple[SegmentKind, ...] = ("time", "node", "worker", "sequence")
+_TSN: tuple[SegmentKind, ...] = ("time", "sequence", "node")
+_TNS: tuple[SegmentKind, ...] = ("time", "node", "sequence")
+_TS: tuple[SegmentKind, ...] = ("time", "sequence")
+_TWS: tuple[SegmentKind, ...] = ("time", "worker", "sequence")
+
+
+def _build(
+    *,
+    time_bits: int,
+    node_bits: int,
+    worker_bits: int,
+    sequence_bits: int,
+    time_unit_ms: int,
+    signed: bool,
+    order: tuple[SegmentKind, ...],
+    epoch_ms: int,
+    node_id: int,
+    worker_id: int,
+    clock_backwards: ClockPolicy,
+    max_backwards_ms: int,
+    clock: ClockKind,
+) -> SnowflakeConfig:
+    return SnowflakeConfig(
+        epoch_ms=epoch_ms,
+        time_unit_ms=time_unit_ms,
+        time_bits=time_bits,
+        node_bits=node_bits,
+        worker_bits=worker_bits,
+        sequence_bits=sequence_bits,
+        node_id=node_id,
+        worker_id=worker_id,
+        signed=signed,
+        order=order,
+        clock_backwards=clock_backwards,
+        max_backwards_ms=max_backwards_ms,
+        clock=clock,
+    )
+
 
 def twitter(
     *,
@@ -57,8 +97,37 @@ def twitter(
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
 ) -> SnowflakeConfig:
-    """Twitter Snowflake: 41 time / 5 node / 5 worker / 12 sequence, 1 ms."""
-    raise NotImplementedError("S1.04")
+    """Twitter Snowflake: 41 time / 5 node / 5 worker / 12 sequence, 1 ms, signed.
+
+    Lifespan about 69.7 years from the epoch; 4096 IDs per ms per generator
+    (4,096,000 IDs/s).
+
+    Args:
+        epoch_ms: Unix epoch of the time field, in ms.
+        node_id: This generator's node ID.
+        worker_id: This generator's worker ID.
+        clock_backwards: Clock-backwards policy.
+        max_backwards_ms: Largest backwards step tolerated.
+        clock: Which clock to use.
+
+    Returns:
+        The preset's config.
+    """
+    return _build(
+        time_bits=41,
+        node_bits=5,
+        worker_bits=5,
+        sequence_bits=12,
+        time_unit_ms=1,
+        signed=True,
+        order=_TNWS,
+        epoch_ms=epoch_ms,
+        node_id=node_id,
+        worker_id=worker_id,
+        clock_backwards=clock_backwards,
+        max_backwards_ms=max_backwards_ms,
+        clock=clock,
+    )
 
 
 def sonyflake(
@@ -70,8 +139,37 @@ def sonyflake(
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
 ) -> SnowflakeConfig:
-    """Sonyflake: 39 time (10 ms) / 8 sequence / 16 node."""
-    raise NotImplementedError("S1.04")
+    """Sonyflake: 39 time (10 ms) / 8 sequence / 16 node, signed.
+
+    Lifespan about 174 years from the epoch; 256 IDs per 10 ms per generator
+    (25,600 IDs/s).
+
+    Args:
+        epoch_ms: Unix epoch of the time field, in ms.
+        node_id: This generator's node ID.
+        worker_id: This generator's worker ID.
+        clock_backwards: Clock-backwards policy.
+        max_backwards_ms: Largest backwards step tolerated.
+        clock: Which clock to use.
+
+    Returns:
+        The preset's config.
+    """
+    return _build(
+        time_bits=39,
+        node_bits=16,
+        worker_bits=0,
+        sequence_bits=8,
+        time_unit_ms=10,
+        signed=True,
+        order=_TSN,
+        epoch_ms=epoch_ms,
+        node_id=node_id,
+        worker_id=worker_id,
+        clock_backwards=clock_backwards,
+        max_backwards_ms=max_backwards_ms,
+        clock=clock,
+    )
 
 
 def discord(
@@ -83,8 +181,38 @@ def discord(
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
 ) -> SnowflakeConfig:
-    """Discord: 42 time / 5 node / 5 worker / 12 sequence, unsigned 64-bit."""
-    raise NotImplementedError("S1.04")
+    """Discord: 42 time / 5 node / 5 worker / 12 sequence, unsigned 64-bit.
+
+    Lifespan about 139 years from the epoch; 4096 IDs per ms per generator
+    (4,096,000 IDs/s). Discord calls the node field "worker" and the worker
+    field "process".
+
+    Args:
+        epoch_ms: Unix epoch of the time field, in ms.
+        node_id: This generator's node ID.
+        worker_id: This generator's worker ID.
+        clock_backwards: Clock-backwards policy.
+        max_backwards_ms: Largest backwards step tolerated.
+        clock: Which clock to use.
+
+    Returns:
+        The preset's config.
+    """
+    return _build(
+        time_bits=42,
+        node_bits=5,
+        worker_bits=5,
+        sequence_bits=12,
+        time_unit_ms=1,
+        signed=False,
+        order=_TNWS,
+        epoch_ms=epoch_ms,
+        node_id=node_id,
+        worker_id=worker_id,
+        clock_backwards=clock_backwards,
+        max_backwards_ms=max_backwards_ms,
+        clock=clock,
+    )
 
 
 def instagram(
@@ -96,8 +224,37 @@ def instagram(
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
 ) -> SnowflakeConfig:
-    """Instagram: 41 time / 13 shard / 10 sequence, unsigned 64-bit."""
-    raise NotImplementedError("S1.04")
+    """Instagram: 41 time / 13 shard (node) / 10 sequence, unsigned 64-bit.
+
+    Lifespan about 69.7 years from the epoch; 1024 IDs per ms per generator
+    (1,024,000 IDs/s). There is no default epoch, so ``epoch_ms`` is required.
+
+    Args:
+        epoch_ms: Unix epoch of the time field, in ms.
+        node_id: This generator's node ID.
+        worker_id: This generator's worker ID.
+        clock_backwards: Clock-backwards policy.
+        max_backwards_ms: Largest backwards step tolerated.
+        clock: Which clock to use.
+
+    Returns:
+        The preset's config.
+    """
+    return _build(
+        time_bits=41,
+        node_bits=13,
+        worker_bits=0,
+        sequence_bits=10,
+        time_unit_ms=1,
+        signed=False,
+        order=_TNS,
+        epoch_ms=epoch_ms,
+        node_id=node_id,
+        worker_id=worker_id,
+        clock_backwards=clock_backwards,
+        max_backwards_ms=max_backwards_ms,
+        clock=clock,
+    )
 
 
 def mastodon(
@@ -109,8 +266,37 @@ def mastodon(
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
 ) -> SnowflakeConfig:
-    """Mastodon: 48 time / 16 sequence, unsigned 64-bit."""
-    raise NotImplementedError("S1.04")
+    """Mastodon: 48 time / 16 sequence, unsigned 64-bit.
+
+    The epoch is the Unix epoch. Lifespan about 8,900 years; 65,536 IDs per ms
+    per generator (65,536,000 IDs/s). Node and worker IDs must be 0.
+
+    Args:
+        epoch_ms: Unix epoch of the time field, in ms.
+        node_id: This generator's node ID.
+        worker_id: This generator's worker ID.
+        clock_backwards: Clock-backwards policy.
+        max_backwards_ms: Largest backwards step tolerated.
+        clock: Which clock to use.
+
+    Returns:
+        The preset's config.
+    """
+    return _build(
+        time_bits=48,
+        node_bits=0,
+        worker_bits=0,
+        sequence_bits=16,
+        time_unit_ms=1,
+        signed=False,
+        order=_TS,
+        epoch_ms=epoch_ms,
+        node_id=node_id,
+        worker_id=worker_id,
+        clock_backwards=clock_backwards,
+        max_backwards_ms=max_backwards_ms,
+        clock=clock,
+    )
 
 
 def js_safe(
@@ -122,8 +308,37 @@ def js_safe(
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
 ) -> SnowflakeConfig:
-    """53-bit JavaScript-safe: 41 time / 4 worker / 8 sequence."""
-    raise NotImplementedError("S1.04")
+    """53-bit JavaScript-safe: 41 time / 4 worker / 8 sequence, 1 ms.
+
+    IDs stay below 2**53, so they survive a JavaScript ``Number``. Lifespan
+    about 69.7 years from the epoch; 256 IDs per ms per generator (256,000 IDs/s).
+
+    Args:
+        epoch_ms: Unix epoch of the time field, in ms.
+        node_id: This generator's node ID.
+        worker_id: This generator's worker ID.
+        clock_backwards: Clock-backwards policy.
+        max_backwards_ms: Largest backwards step tolerated.
+        clock: Which clock to use.
+
+    Returns:
+        The preset's config.
+    """
+    return _build(
+        time_bits=41,
+        node_bits=0,
+        worker_bits=4,
+        sequence_bits=8,
+        time_unit_ms=1,
+        signed=True,
+        order=_TWS,
+        epoch_ms=epoch_ms,
+        node_id=node_id,
+        worker_id=worker_id,
+        clock_backwards=clock_backwards,
+        max_backwards_ms=max_backwards_ms,
+        clock=clock,
+    )
 
 
 def bits32(
@@ -135,8 +350,37 @@ def bits32(
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
 ) -> SnowflakeConfig:
-    """32-bit demo layout: 21 time (1 s) / 3 worker / 8 sequence."""
-    raise NotImplementedError("S1.04")
+    """32-bit demo layout: 21 time (1 s) / 3 worker / 8 sequence.
+
+    Lifespan only about 24 days from the epoch; 256 IDs per second per
+    generator. For demos; ``epoch_ms`` is required.
+
+    Args:
+        epoch_ms: Unix epoch of the time field, in ms.
+        node_id: This generator's node ID.
+        worker_id: This generator's worker ID.
+        clock_backwards: Clock-backwards policy.
+        max_backwards_ms: Largest backwards step tolerated.
+        clock: Which clock to use.
+
+    Returns:
+        The preset's config.
+    """
+    return _build(
+        time_bits=21,
+        node_bits=0,
+        worker_bits=3,
+        sequence_bits=8,
+        time_unit_ms=1000,
+        signed=True,
+        order=_TWS,
+        epoch_ms=epoch_ms,
+        node_id=node_id,
+        worker_id=worker_id,
+        clock_backwards=clock_backwards,
+        max_backwards_ms=max_backwards_ms,
+        clock=clock,
+    )
 
 
 def bits48(
@@ -148,8 +392,36 @@ def bits48(
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
 ) -> SnowflakeConfig:
-    """48-bit layout: 31 time (1 s) / 3 node / 3 worker / 11 sequence."""
-    raise NotImplementedError("S1.04")
+    """48-bit layout: 31 time (1 s) / 3 node / 3 worker / 11 sequence.
+
+    Lifespan about 68 years from the epoch; 2048 IDs per second per generator.
+
+    Args:
+        epoch_ms: Unix epoch of the time field, in ms.
+        node_id: This generator's node ID.
+        worker_id: This generator's worker ID.
+        clock_backwards: Clock-backwards policy.
+        max_backwards_ms: Largest backwards step tolerated.
+        clock: Which clock to use.
+
+    Returns:
+        The preset's config.
+    """
+    return _build(
+        time_bits=31,
+        node_bits=3,
+        worker_bits=3,
+        sequence_bits=11,
+        time_unit_ms=1000,
+        signed=True,
+        order=_TNWS,
+        epoch_ms=epoch_ms,
+        node_id=node_id,
+        worker_id=worker_id,
+        clock_backwards=clock_backwards,
+        max_backwards_ms=max_backwards_ms,
+        clock=clock,
+    )
 
 
 def bits96(
@@ -161,8 +433,37 @@ def bits96(
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
 ) -> SnowflakeConfig:
-    """96-bit layout: 48 time / 16 node / 16 worker / 16 sequence."""
-    raise NotImplementedError("S1.04")
+    """96-bit layout: 48 time / 16 node / 16 worker / 16 sequence, 1 ms.
+
+    Lifespan about 8,900 years from the epoch; 65,536 IDs per ms per generator
+    (65,536,000 IDs/s). The ID does not fit 64 bits.
+
+    Args:
+        epoch_ms: Unix epoch of the time field, in ms.
+        node_id: This generator's node ID.
+        worker_id: This generator's worker ID.
+        clock_backwards: Clock-backwards policy.
+        max_backwards_ms: Largest backwards step tolerated.
+        clock: Which clock to use.
+
+    Returns:
+        The preset's config.
+    """
+    return _build(
+        time_bits=48,
+        node_bits=16,
+        worker_bits=16,
+        sequence_bits=16,
+        time_unit_ms=1,
+        signed=False,
+        order=_TNWS,
+        epoch_ms=epoch_ms,
+        node_id=node_id,
+        worker_id=worker_id,
+        clock_backwards=clock_backwards,
+        max_backwards_ms=max_backwards_ms,
+        clock=clock,
+    )
 
 
 PRESETS: Mapping[PresetName, Callable[..., SnowflakeConfig]] = {

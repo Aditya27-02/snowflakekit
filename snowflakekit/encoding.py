@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Literal
 
+from .errors import ConfigError, DecodeError
+
 __all__ = [
     "BASE32",
     "BASE36",
@@ -41,13 +43,37 @@ class Codec:
         self.case_insensitive = case_insensitive
         self.aliases: Mapping[str, str] = dict(aliases or {})
         self.sortable = list(alphabet) == sorted(alphabet)
+        lookup = {ch: i for i, ch in enumerate(alphabet)}
+        if case_insensitive:
+            for i, ch in enumerate(alphabet):
+                lookup.setdefault(ch.lower(), i)
+                lookup.setdefault(ch.upper(), i)
+        for src, dst in self.aliases.items():
+            idx = lookup[dst]
+            lookup.setdefault(src, idx)
+            if case_insensitive:
+                lookup.setdefault(src.lower(), idx)
+                lookup.setdefault(src.upper(), idx)
+        self._lookup = lookup
 
     def __repr__(self) -> str:
         return f"Codec({self.name!r})"
 
     def width_for(self, bits: int) -> int:
         """Return the number of characters needed for ``2**bits - 1``."""
-        raise NotImplementedError("S1.06")
+        if isinstance(bits, bool) or not isinstance(bits, int) or bits < 0:
+            raise ValueError(f"bits must be a non-negative int, got {bits!r}")
+        return len(self._digits((1 << bits) - 1))
+
+    def _digits(self, value: int) -> str:
+        base = len(self.alphabet)
+        if value == 0:
+            return self.alphabet[0]
+        out: list[str] = []
+        while value:
+            value, rem = divmod(value, base)
+            out.append(self.alphabet[rem])
+        return "".join(reversed(out))
 
     def encode(
         self,
@@ -66,8 +92,27 @@ class Codec:
 
         Returns:
             The encoded text.
+
+        Raises:
+            ValueError: Negative or non-int value, or a value that does not
+                fit ``width``.
         """
-        raise NotImplementedError("S1.06")
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"value must be an int, got {type(value).__name__}")
+        if value < 0:
+            raise ValueError(f"value must be non-negative, got {value}")
+        text = self._digits(value)
+        if width is None:
+            return text
+        if width == "auto":
+            width = self.width_for(bits)
+        elif isinstance(width, bool) or not isinstance(width, int) or width < 1:
+            raise ValueError(f"width must be a positive int or 'auto', got {width!r}")
+        if len(text) > width:
+            raise ValueError(
+                f"value {value} needs {len(text)} characters, more than width {width}"
+            )
+        return self.alphabet[0] * (width - len(text)) + text
 
     def decode(self, text: str) -> int:
         """Decode text produced by :meth:`encode`.
@@ -75,7 +120,20 @@ class Codec:
         Raises:
             DecodeError: Empty input or a character outside the alphabet.
         """
-        raise NotImplementedError("S1.06")
+        if not isinstance(text, str) or not text:
+            raise DecodeError("cannot decode empty input")
+        base = len(self.alphabet)
+        value = 0
+        for pos, char in enumerate(text):
+            idx = self._lookup.get(char)
+            if idx is None:
+                raise DecodeError(
+                    f"invalid character {char!r} at position {pos} for {self.name}",
+                    position=pos,
+                    char=char,
+                )
+            value = value * base + idx
+        return value
 
 
 BASE62 = Codec(
@@ -103,4 +161,10 @@ def get_codec(name: str) -> Codec:
     Raises:
         ConfigError: Unknown codec name.
     """
-    raise NotImplementedError("S1.06")
+    try:
+        return CODECS[name]
+    except (KeyError, TypeError):
+        known = ", ".join(CODECS)
+        raise ConfigError(
+            f"unknown codec {name!r}; expected one of: {known}", field="codec"
+        ) from None

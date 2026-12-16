@@ -6,6 +6,8 @@ import datetime as dt
 from dataclasses import dataclass, field
 
 from .config import SnowflakeConfig
+from .errors import ConfigError, DecodeError
+from .presets import get_preset
 
 __all__ = ["SnowflakeInfo", "compose", "parse", "parse_with"]
 
@@ -39,7 +41,14 @@ class SnowflakeInfo:
 
     def as_dict(self) -> dict[str, int | str]:
         """Return a JSON-serialisable dict (``id`` as a string)."""
-        raise NotImplementedError("S1.07")
+        return {
+            "id": str(self.id),
+            "timestamp_ms": self.timestamp_ms,
+            "datetime": self.datetime.isoformat(),
+            "node_id": self.node_id,
+            "worker_id": self.worker_id,
+            "sequence": self.sequence,
+        }
 
 
 def parse_with(config: SnowflakeConfig, snowflake_id: int) -> SnowflakeInfo:
@@ -81,8 +90,27 @@ def parse(
 
     Returns:
         The decoded fields.
+
+    Raises:
+        TypeError: Neither or both of ``preset`` and ``config`` were given.
+        DecodeError: ``value`` is not a non-negative integer that fits the layout.
     """
-    raise NotImplementedError("S1.07")
+    if (preset is None) == (config is None):
+        if preset is None:
+            raise TypeError(
+                "layout cannot be detected from an integer; pass preset= or config="
+            )
+        raise TypeError("pass only one of preset= or config=, not both")
+    if config is None:
+        assert preset is not None
+        config = get_preset(preset)
+    if isinstance(value, str):
+        if not (value.isascii() and value.isdigit()):
+            raise DecodeError(f"{value!r} is not a decimal ID string")
+        number = int(value)
+    else:
+        number = value
+    return parse_with(config, number)
 
 
 def compose(
@@ -101,5 +129,24 @@ def compose(
         node_id: Node ID.
         worker_id: Worker ID.
         sequence: Sequence number.
+
+    Raises:
+        ConfigError: The time is before the epoch or beyond the time bits, or
+            an ID field is out of range.
     """
-    raise NotImplementedError("S1.07")
+    layout = config.layout
+    elapsed = timestamp_ms - config.epoch_ms
+    if elapsed < 0:
+        raise ConfigError(
+            f"timestamp_ms {timestamp_ms} is before the epoch {config.epoch_ms}",
+            field="timestamp_ms",
+        )
+    unit = elapsed // config.time_unit_ms
+    max_unit = layout.max_value("time")
+    if unit > max_unit:
+        raise ConfigError(
+            f"timestamp_ms {timestamp_ms} is beyond the last time unit "
+            f"({max_unit} units after the epoch)",
+            field="timestamp_ms",
+        )
+    return layout.pack(time=unit, node=node_id, worker=worker_id, sequence=sequence)

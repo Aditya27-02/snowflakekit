@@ -720,6 +720,12 @@ class SnowflakeGenerator:
 - **Acceptance (tests):** default generator works (fixes the 0.1.1 crash); IDs strictly increasing; `FakeClock` sequence exhaustion → `sleeps` recorded and IDs continue in the next unit; overflow raises `TimeExhaustedError` matching "Time bits exhausted"; epoch in the future raises `EpochInFutureError` matching "before the configured epoch"; a failed call leaves the generator usable and the lock free (ported 0.1.x tests). Also port: 32-bit (`bits32`-like hand config) unique IDs, 48-bit and 64-bit concurrent uniqueness via `asyncio.gather`. Concurrency (`slow`): 8 threads × 50k IDs, all unique and increasing per thread; mixed 4 threads + 200 asyncio tasks; `next_ids(10_000)` unique and increasing. `stats()` counters. `parse` round-trip.
 - **Verify:** `make sprint T="tests/test_generator.py tests/test_generator_concurrency.py" F="snowflakekit/generator.py"`.
 
+#### Notes from Batch 1
+- (a) The sequencer added `SequencerState.high_water_ms` and a pure helper `skew_ms(state, now_ms, cfg)`. Call `skew_ms` under the lock before `step_batch`. If the policy is `logical`, pairs were issued and the result is > 0, call `on_clock_skew` with it. `Wait.seconds` is in seconds. `step_batch` restores state if it raises. `apply_floor` only moves state forward. If the previous lease holder's `last_timestamp_ms` is ahead of the clock: `wait` sleeps (or raises past `max_backwards_ms`), `raise` raises `ClockMovedBackwardsError`, and `logical` borrows within the limit.
+- (b) An expired layout constructs with a warning. `next_id` must raise `TimeExhaustedError`, with a message that includes "Time bits exhausted". An epoch in the future raises `EpochInFutureError`, with a message that includes "before the configured epoch".
+- (c) Provider sprints plug into the conformance suite like this: `provider_conformance(lambda: Provider(<same backend>), config=cfg, force_expire=fn, capacity=N, clock=clk)`, or `await aprovider_conformance(...)`. The backend must start empty with exactly `capacity` slots. After `force_expire(lease)`, another acquirer must be able to take the slot. `MemoryRegistry.holder(slot, target=...)` keeps targets separate.
+- (d) `ConfigError.field` values from layout validation: `"<kind>_bits"`, `"segments"`, `"signed"`, `"time_unit_ms"`, `"order"`.
+
 ### S2.02 Fork registry — **Opus** (reviewed in S5.01)
 - **Goal:** `_fork.register` and the at-fork hook.
 - **Owned files:** `snowflakekit/_fork.py`, `tests/test_fork_registry.py`.

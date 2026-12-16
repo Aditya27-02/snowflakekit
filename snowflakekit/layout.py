@@ -15,6 +15,9 @@ __all__ = ["SEGMENT_KINDS", "Layout", "Segment", "SegmentKind"]
 SegmentKind = Literal["time", "node", "worker", "sequence"]
 SEGMENT_KINDS: tuple[SegmentKind, ...] = ("time", "node", "worker", "sequence")
 _OPTIONAL_KINDS: Final[frozenset[SegmentKind]] = frozenset({"node", "worker"})
+_MIN_TOTAL_BITS: Final = 8
+_MAX_TOTAL_BITS: Final = 128
+_MAX_SIGNED_BITS: Final = 63
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +55,8 @@ class Layout:
     _total_bits: int = field(init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
-        """Precompute shifts and masks, then validate."""
+        """Validate, then precompute shifts and masks."""
+        self._validate()
         shifts: dict[SegmentKind, int] = {}
         masks: dict[SegmentKind, int] = {}
         offset = 0
@@ -63,7 +67,6 @@ class Layout:
         object.__setattr__(self, "_shifts", shifts)
         object.__setattr__(self, "_masks", masks)
         object.__setattr__(self, "_total_bits", offset)
-        self._validate()
 
     @classmethod
     def from_bits(
@@ -90,6 +93,10 @@ class Layout:
 
         Returns:
             The layout.
+
+        Raises:
+            ConfigError: A width is negative or not an int, or ``order`` is not a
+                permutation of the kinds with non-zero widths.
         """
         widths: dict[SegmentKind, int] = {
             "time": time_bits,
@@ -97,6 +104,13 @@ class Layout:
             "worker": worker_bits,
             "sequence": sequence_bits,
         }
+        for kind, width in widths.items():
+            _check_int(width, f"{kind}_bits")
+            if width < 0:
+                raise ConfigError(
+                    f"{kind}_bits must be >= 0, got {width}", field=f"{kind}_bits"
+                )
+        _check_order(order, widths)
         segments = tuple(
             Segment(kind, widths[kind])
             for kind in order
@@ -186,4 +200,111 @@ class Layout:
         return build_report(self, epoch_ms, now_ms=now_ms)
 
     def _validate(self) -> None:
-        """Reject invalid layouts (S1.01; no-op until then)."""
+        """Reject invalid layouts.
+
+        Raises:
+            ConfigError: The layout is invalid; ``.field`` names the culprit.
+        """
+        segments = self.segments
+        if not isinstance(segments, tuple):
+            raise ConfigError(
+                f"segments must be a tuple, got {type(segments).__name__}",
+                field="segments",
+            )
+        if not segments:
+            raise ConfigError("a layout needs at least one segment", field="segments")
+        seen: set[str] = set()
+        total = 0
+        for segment in segments:
+            if not isinstance(segment, Segment):
+                raise ConfigError(
+                    f"segments must hold Segment objects, got {segment!r}",
+                    field="segments",
+                )
+            kind = segment.kind
+            if kind not in SEGMENT_KINDS:
+                raise ConfigError(
+                    f"unknown segment kind {kind!r}; expected one of {SEGMENT_KINDS}",
+                    field="segments",
+                )
+            if kind in seen:
+                raise ConfigError(f"duplicate {kind!r} segment", field="segments")
+            seen.add(kind)
+            _check_int(segment.bits, f"{kind}_bits")
+            if segment.bits < 1:
+                raise ConfigError(
+                    f"{kind} segment must be at least 1 bit, got {segment.bits}",
+                    field=f"{kind}_bits",
+                )
+            total += segment.bits
+        for required in ("time", "sequence"):
+            if required not in seen:
+                raise ConfigError(
+                    f"a layout needs a {required!r} segment", field="segments"
+                )
+        if segments[0].kind != "time":
+            raise ConfigError(
+                "the 'time' segment must come first (most significant)",
+                field="segments",
+            )
+        _check_int(self.time_unit_ms, "time_unit_ms")
+        if self.time_unit_ms < 1:
+            raise ConfigError(
+                f"time_unit_ms must be >= 1, got {self.time_unit_ms}",
+                field="time_unit_ms",
+            )
+        if not isinstance(self.signed, bool):
+            raise ConfigError(
+                f"signed must be a bool, got {type(self.signed).__name__}",
+                field="signed",
+            )
+        if total < _MIN_TOTAL_BITS:
+            raise ConfigError(
+                f"layout is {total} bits; the minimum is {_MIN_TOTAL_BITS}",
+                field="segments",
+            )
+        if total > _MAX_TOTAL_BITS:
+            raise ConfigError(
+                f"layout is {total} bits; the maximum is {_MAX_TOTAL_BITS}",
+                field="segments",
+            )
+        if self.signed and total > _MAX_SIGNED_BITS:
+            raise ConfigError(
+                f"layout is {total} bits, which does not fit a signed 64-bit "
+                f"integer (max {_MAX_SIGNED_BITS}); set signed=False",
+                field="signed",
+            )
+
+
+def _check_int(value: object, name: str) -> None:
+    """Raise ``ConfigError`` unless ``value`` is an ``int`` (bools rejected)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(
+            f"{name} must be an int, got {type(value).__name__}", field=name
+        )
+
+
+def _check_order(order: object, widths: dict[SegmentKind, int]) -> None:
+    """Check that ``order`` lists each kind with non-zero width exactly once.
+
+    Zero-width kinds may be listed or left out. Unknown kinds are rejected.
+    """
+    if not isinstance(order, tuple | list):
+        raise ConfigError(
+            f"order must be a tuple of segment kinds, got {type(order).__name__}",
+            field="order",
+        )
+    unknown = [kind for kind in order if kind not in SEGMENT_KINDS]
+    if unknown:
+        raise ConfigError(
+            f"order has unknown kinds {unknown}; expected kinds from {SEGMENT_KINDS}",
+            field="order",
+        )
+    if len(set(order)) != len(order):
+        raise ConfigError(f"order lists a kind twice: {tuple(order)}", field="order")
+    missing = [kind for kind in SEGMENT_KINDS if widths[kind] and kind not in order]
+    if missing:
+        raise ConfigError(
+            f"order {tuple(order)} leaves out {missing}, which have non-zero bits",
+            field="order",
+        )

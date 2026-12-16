@@ -135,8 +135,6 @@ def test_settings_without_pydantic_raises_missing_extra(
 
 
 def test_stub_names_owner_sprint() -> None:
-    with pytest.raises(NotImplementedError, match=r"S1\.04"):
-        presets.twitter()
     with pytest.raises(NotImplementedError, match=r"S2\.01"):
         snowflakekit.SnowflakeGenerator()
 

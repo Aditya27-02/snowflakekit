@@ -10,6 +10,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - License changed from MIT to Apache-2.0 starting with 1.0.0; 0.1.x releases remain MIT.
 
 ### Added
+- Batch 1 core pieces: `SnowflakeConfig` (validation, `describe()`, `from_env`, `from_mapping`), `Layout` and `Segment`, `LayoutReport`, the pure sequencer (`SequencerState`, `step`, `step_batch`, `skew_ms`), clocks (`SystemClock`, `MonotonicClock`), presets (`twitter`, `sonyflake`, `discord`, `instagram`, `mastodon`, `js_safe`, `bits32`, `bits48`, `bits96`), `parse` and `SnowflakeInfo`, `encoding`, the error hierarchy, `GeneratorStats`, the provider base types, `MemoryRegistry`/`MemoryProvider` and a provider conformance suite.
+- An expired layout can still be constructed (for `parse()` of historic IDs); it emits `SnowflakeLayoutWarning`.
 - `LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md` and this changelog.
 - `Makefile` for development and releases.
 

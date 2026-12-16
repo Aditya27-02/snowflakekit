@@ -96,7 +96,7 @@ def test_zero_bit_worker_is_dropped_from_config() -> None:
 
 def test_absent_kind_unpacks_as_zero() -> None:
     layout = Layout.from_bits(
-        time_bits=48, node_bits=0, worker_bits=0, sequence_bits=16
+        time_bits=48, node_bits=0, worker_bits=0, sequence_bits=16, signed=False
     )
     assert layout.unpack(layout.pack(time=7, sequence=3)) == {
         "time": 7,

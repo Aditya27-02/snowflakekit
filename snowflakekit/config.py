@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import time
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Final, Literal
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Final, Literal, get_args
 
+from .errors import ConfigError, SnowflakeLayoutWarning
 from .layout import Layout, SegmentKind
 
 if TYPE_CHECKING:
@@ -27,6 +30,19 @@ MASTODON_EPOCH_MS: Final[int] = 0
 
 ClockPolicy = Literal["wait", "raise", "logical"]
 ClockKind = Literal["system", "monotonic"]
+
+_INT_FIELDS: Final[tuple[str, ...]] = (
+    "epoch_ms",
+    "time_unit_ms",
+    "time_bits",
+    "node_bits",
+    "worker_bits",
+    "sequence_bits",
+    "node_id",
+    "worker_id",
+    "max_backwards_ms",
+)
+_YEAR_MS: Final[int] = 365 * 24 * 3600 * 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +85,7 @@ class SnowflakeConfig:
 
     def __post_init__(self) -> None:
         """Build the layout, then validate."""
+        self._check_types()
         layout = Layout.from_bits(
             time_bits=self.time_bits,
             node_bits=self.node_bits,
@@ -81,8 +98,72 @@ class SnowflakeConfig:
         object.__setattr__(self, "_layout", layout)
         self._validate()
 
+    def _check_types(self) -> None:
+        """Reject bools and non-ints in integer fields."""
+        for name in _INT_FIELDS:
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ConfigError(f"{name} must be an int, got {value!r}", field=name)
+        if not isinstance(self.signed, bool):
+            raise ConfigError(
+                f"signed must be a bool, got {self.signed!r}", field="signed"
+            )
+
     def _validate(self) -> None:
-        """Reject invalid configurations (S1.03; no-op until then)."""
+        """Reject invalid configurations.
+
+        Raises:
+            ConfigError: A field is out of range or has the wrong type.
+        """
+        if self.sequence_bits < 1:
+            raise ConfigError("sequence_bits must be >= 1", field="sequence_bits")
+        if not 0 <= self.node_id <= self.max_node_id:
+            raise ConfigError(
+                f"node_id {self.node_id} out of range 0..{self.max_node_id}",
+                field="node_id",
+            )
+        if not 0 <= self.worker_id <= self.max_worker_id:
+            raise ConfigError(
+                f"worker_id {self.worker_id} out of range 0..{self.max_worker_id}",
+                field="worker_id",
+            )
+        if self.clock_backwards not in get_args(ClockPolicy):
+            raise ConfigError(
+                f"clock_backwards must be one of {get_args(ClockPolicy)}, "
+                f"got {self.clock_backwards!r}",
+                field="clock_backwards",
+            )
+        if self.max_backwards_ms < 0:
+            raise ConfigError("max_backwards_ms must be >= 0", field="max_backwards_ms")
+        if self.clock not in get_args(ClockKind):
+            raise ConfigError(
+                f"clock must be one of {get_args(ClockKind)}, got {self.clock!r}",
+                field="clock",
+            )
+        if self.epoch_ms < 0:
+            raise ConfigError("epoch_ms must be >= 0", field="epoch_ms")
+        now_ms = time.time_ns() // 1_000_000
+        if self.epoch_ms > now_ms:
+            raise ConfigError("epoch is in the future", field="epoch_ms")
+        end_ms = self._end_ms()
+        if end_ms <= now_ms:
+            warnings.warn(
+                f"layout is expired: time bits ran out on "
+                f"{self.end_of_life:%Y-%m-%d}; IDs can be parsed but not generated",
+                SnowflakeLayoutWarning,
+                stacklevel=4,
+            )
+        elif end_ms - now_ms < _YEAR_MS:
+            warnings.warn(
+                f"time bits run out on {self.end_of_life:%Y-%m-%d}, "
+                "less than a year from now",
+                SnowflakeLayoutWarning,
+                stacklevel=4,
+            )
+
+    def _end_ms(self) -> int:
+        """Unix ms at which the time bits run out."""
+        return self.epoch_ms + (1 << self.time_bits) * self.time_unit_ms
 
     @property
     def layout(self) -> Layout:
@@ -112,12 +193,12 @@ class SnowflakeConfig:
     @property
     def lifetime(self) -> timedelta:
         """How long the time bits last from the epoch."""
-        raise NotImplementedError("S1.03")
+        return timedelta(milliseconds=(1 << self.time_bits) * self.time_unit_ms)
 
     @property
     def end_of_life(self) -> datetime:
         """When the time bits run out (UTC)."""
-        raise NotImplementedError("S1.03")
+        return datetime.fromtimestamp(0, UTC) + timedelta(milliseconds=self._end_ms())
 
     def describe(self, *, now_ms: int | None = None) -> LayoutReport:
         """Return a :class:`LayoutReport` for this config.
