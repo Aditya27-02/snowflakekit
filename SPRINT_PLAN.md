@@ -43,11 +43,11 @@ Decisions I made in this plan (flag any you disagree with):
 | 1 Core pieces | S1.01–S1.10, then S1.11 | 10, then 1 | All merged; `make test` + `make lint` green after S1.11 |
 | 2 Generator + core providers | S2.01–S2.09, then S2.10 | 9, then 1 | Same, plus `make test` green 3× in a row (flake check) |
 | 3 Integration + extras providers | S3.01–S3.07, then S3.08 | 7, then 1 | Same, plus `make test-integration` green against `compose.test.yml` (owner runs it locally once) |
-| 4 Tools, docs, CI, release plumbing | S4.01–S4.11 | 11 | CI workflow green on the PR into `feat/v1`; README/CHANGELOG reviewed by owner |
+| 4 Tools, docs, CI, release plumbing, asyncpg provider | S4.01–S4.12 | 12 | CI workflow green on the PR into `feat/v1`; README/CHANGELOG reviewed by owner |
 | 5 Reviews, fixes, release gate | S5.01–S5.05 → S5.11–S5.15 → S5.20 | 5 → ≤5 → 1 | Every review finding is fixed or waived by the owner; S5.20 checklist done; owner tags `v1.0.0` |
 | 6 Benchmarks | S6.01, S6.02 | 2 | Comparison table published in `docs/benchmarks.md`; regression job green on `main` |
 
-Totals: **55 sprints** (2 + 11 + 10 + 8 + 11 + 11 + 2; Batch 5 counts all 5 fix slots, some may be skipped).
+Totals: **56 sprints** (2 + 11 + 10 + 8 + 12 + 11 + 2; Batch 5 counts all 5 fix slots, some may be skipped).
 Opus sprints are listed in §K.
 
 ---
@@ -135,6 +135,7 @@ snowflakekit/
     mysql.py         MYSQL dialect, MySQLProvider             [mysql]          [S3.04]
     zookeeper.py     ZooKeeperProvider                        [zookeeper]      [S3.05]
     etcd.py          EtcdProvider                             [etcd]           [S3.06]
+    asyncpg.py       AsyncPostgresProvider                    [asyncpg]        [S4.12]
   integrations/      optional third-party integrations
     __init__.py      (docstring only)
     pydantic.py      SnowflakeIDStr annotated type          [pydantic]       [S4.02]
@@ -434,7 +435,7 @@ class Lease:
     node_id: int
     worker_id: int
     expires_at: float | None = None        # Clock.monotonic() deadline; None = never expires
-    ttl_s: float | None = None             # lease length; heartbeat every ttl_s/3, fence margin ttl_s/5
+    ttl_s: float | None = None             # lease length; heartbeat every ttl_s/3, fence margin max(ttl_s/5, time unit + logical lead)
     last_timestamp_ms: int | None = None   # max Unix ms ever issued under this ID by earlier holders
     token: object = None                   # provider-private
 
@@ -485,7 +486,7 @@ def split_slot(slot: int, config: SnowflakeConfig, target: SlotTarget) -> tuple[
 class LeaseHolder(Protocol):              # what the generator calls
     @property
     def generation(self) -> int: ...      # +1 every time a new lease is installed
-    def peek(self) -> Lease | None: ...   # no I/O, no blocking; None if no lease or now >= expires_at - margin
+    def peek(self) -> Lease | None: ...   # no I/O, no blocking; None if no lease, now >= fence_at, or provider.lease_fenced(lease)
     def ensure(self) -> Lease: ...        # sync; acquire/renew as needed; raises LeaseExpiredError, provider errors
     async def aensure(self) -> Lease: ...
     def note_issued(self, timestamp_ms: int) -> None: ...   # O(1), called under the generator lock
@@ -504,6 +505,16 @@ class LeaseManager:                       # S2.03
 def make_lease_holder(worker_ids: WorkerIds, config: SnowflakeConfig, clock: Clock) -> tuple[LeaseHolder, bool]
     # B0 impl: static -> (StaticLeaseManager, True); provider -> (LeaseManager, False)
 ```
+
+Fencing rules (final after Batch 3):
+- `fence_at = expires_at - max(ttl_s / 5, (time_unit_ms + lead_ms) / 1000)`; `lead_ms` is
+  `max_backwards_ms` under the `logical` policy, else 0. The last ID before the fence can carry
+  a timestamp up to one time unit (plus the lead) past it.
+- Optional provider hook `lease_fenced(lease) -> bool` (no I/O). `peek()` calls it on every ID;
+  True fences at once. `ZooKeeperProvider` uses it for `SUSPENDED`/`LOST` (S3.08).
+- The generator compares **lease objects**, not `generation`: under its lock it calls
+  `holder.peek()` and re-installs the IDs when `lease is not self._lease`. `generation` is for
+  stats only.
 
 ### C.13 `runtime/fork.py` and `runtime/generator.py`
 
@@ -856,7 +867,7 @@ from `compose.test.yml`, skipped when the URL env var is unset.
 ### S3.04 MySQL dialect — **Opus** (reviewed in S5.03)
 - **Owned files:** `snowflakekit/providers/mysql.py`, `tests/providers/test_mysql.py`.
 - **Depends on:** S2.08. Extra `[mysql]` (`PyMySQL>=1.1`).
-- **Acceptance:** `MYSQL: SqlDialect` (`DATETIME(6)`, `NOW(6)`, `%s` params, `INSERT IGNORE` for the insert step with an affected-rows check; InnoDB; no `RETURNING`, so read `last_ts` in the same transaction with `SELECT ... FOR UPDATE`) and `MySQLProvider(*, host, user, password, database, port=3306, **kw)` with autocommit off per operation. Default tests: SQL shape through `tests/fakes/recording_dbapi.py` (import it; it is owned by S3.03. If S3.03 is not merged yet, copy it into `tests/fakes/recording_dbapi_mysql.py`, which you own). Integration (`SNOWFLAKEKIT_TEST_MYSQL_URL`): conformance + concurrent acquire.
+- **Acceptance:** `MYSQL: SqlDialect` (`DATETIME(6)`, `NOW(6)`, `%s` params, `INSERT IGNORE` for the insert step with an affected-rows check; InnoDB; no `RETURNING`, so read `last_ts` in the same transaction with `SELECT ... FOR UPDATE`) and `MySQLProvider(*, host, user, password, database, port=3306, **kw)` with autocommit off per operation. Default tests: SQL shape through `tests/fakes/recording_dbapi.py` (owned by S3.03; S3.08 removed the temporary MySQL copy). Integration (`SNOWFLAKEKIT_TEST_MYSQL_URL`): conformance + concurrent acquire.
 - **Verify:** `make sprint T="tests/providers/test_mysql.py" F="snowflakekit/providers/mysql.py"`.
 
 ### S3.05 ZooKeeper provider — **Opus** (reviewed in S5.04)
@@ -884,9 +895,27 @@ from `compose.test.yml`, skipped when the URL env var is unset.
 - **Acceptance:** importing `snowflakekit` does not import redis/psycopg/pymysql/kazoo/etcd3gw/pydantic (assert via `sys.modules` in a subprocess); each extras provider without its package raises `MissingExtraError`; a generator runs with each extras provider through its fake; the owner's `make test-integration` run against `compose.test.yml` is green.
 - **Verify:** `make test && make lint`, then the owner runs `make services-up && make test-integration`.
 
+#### Notes from Batch 3 (S3.08), for the Batch 5 reviewers
+- (a) Redis (S5.04): the acquire script builds slot keys inside Lua from the hash-tagged prefix
+  instead of declaring them in `KEYS`. Cluster-safe through the shared `{snowflakekit:<ns>}`
+  hash tag, but the keys are not declared. When the table is nearly full it loops over every
+  slot in one script call.
+- (b) ZooKeeper (S5.04): `renew` checks `ephemeralOwner` against the session that acquired the
+  slot (stored in the token). `lease_fenced` stops IDs on `SUSPENDED` and after `LOST`; a session
+  timeout above 40 s warns with `InsecureWorkerIdWarning`.
+- (c) MySQL (S5.03): the dialect uses `UTC_TIMESTAMP(6)`, not `NOW(6)`, so expiry does not
+  depend on the session `time_zone`.
+- (d) etcd (S5.04): the etcd lease TTL is `ceil(ttl_s)` (min 1); the local deadline uses `ttl_s`.
+- (e) `SqlLeaseProvider` replaces its table-creation lock in a forked child (fork registry).
+- (f) **Known limit (document in S4.05):** safety assumes the backend never frees a slot before
+  the holder's local deadline. A backend that frees it early while the holder is still issuing
+  (Redis failover to a replica that missed the `SET`, a manual key/row delete, an operator
+  revoking the etcd lease, a ZK session closed from another client) can cause duplicate IDs
+  until the holder's next renew fails.
+
 ---
 
-## H. Batch 4 — CLI, integrations, docs, CI, release plumbing (11 parallel)
+## H. Batch 4 — CLI, integrations, docs, CI, release plumbing (12 parallel)
 
 No integration sprint is needed: owned files are disjoint and none touch `__init__.py`.
 The core ID type is `snowflakekit.SnowflakeID` (`NewType("SnowflakeID", int)`, S2.10). Every
@@ -898,11 +927,14 @@ the owner does these steps; owned files stay disjoint.
 - Before the batch starts: **done in Batch 2.** `pyproject.toml` already has
   `django = ["django>=5.2"]` and `tortoise = ["tortoise-orm>=1.0"]` (in `all`), the mypy
   overrides for `django.*`/`tortoise.*`, and `uv.lock` is updated (Django 6.1, Tortoise 1.1).
-- After merging S4.01–S4.11:
+- After merging S4.01–S4.12:
   1. `make install`, `make test`, `make lint` green; `tests/integrations/test_django.py` and
      `tests/integrations/test_tortoise.py` run (not skip).
   2. `uv run pytest tests/test_docs_examples.py` green (covers `docs/dependency-injection.md`).
   3. CI (S4.07) installs every extra in the default test job, including `django` and `tortoise`.
+  4. Export `AsyncPostgresProvider` lazily from `snowflakekit/providers/__init__.py` (S4.12 does
+     not own it) and add a CHANGELOG line. The `[asyncpg]` extra (in `all`) and the `asyncpg.*`
+     mypy override are done in Batch 3.
 
 ### S4.01 CLI — Sonnet
 - **Owned files:** `snowflakekit/cli.py`, `snowflakekit/__main__.py`, `tests/test_cli.py`.
@@ -961,6 +993,12 @@ the owner does these steps; owned files stay disjoint.
 - **Acceptance:** `SnowflakeField(fields.BigIntField)` with the same auto-fill rules as S4.10: explicit `generator=`, else the lazily created module default from `SnowflakeConfig.from_env()` (thread-safe, created on first insert). The ID is filled on insert when the value is None (through the field's `default` callable or by overriding the value hook Tortoise calls on create; the sprint picks one and documents why). As a primary key it must not be database-generated (`generated=False`). >63-bit layout → `ConfigError`; an async-only provider → `TypeError` at construction (the default callable is sync); without tortoise-orm the import raises `MissingExtraError` with the `[tortoise]` pip hint. Example `examples/tortoise_app.py` with `id = SnowflakeField(primary_key=True)` (use the pk keyword the installed Tortoise version expects). Tests (`pytest.importorskip("tortoise")`): `Tortoise.init(db_url="sqlite://:memory:", modules={"models": [__name__]})` + `generate_schemas()`, closed after each test; `create()`, `save()` and `bulk_create()` fill increasing IDs that parse; an explicit ID is kept; the default generator honours `SNOWFLAKEKIT_WORKER_ID`; the >63-bit error.
 - **Verify:** `make sprint T="tests/integrations/test_tortoise.py" F="snowflakekit/integrations/tortoise.py"`.
 
+### S4.12 AsyncPostgresProvider (asyncpg) — **Opus** (reviewed in S5.03)
+- **Owned files:** `snowflakekit/providers/asyncpg.py`, `tests/providers/test_asyncpg.py`.
+- **Depends on:** C.11, S2.08, S3.03, S1.10. Extra `[asyncpg]` (`asyncpg>=0.30`; already in `pyproject.toml`).
+- **Acceptance:** `AsyncPostgresProvider` is an async `WorkerIdProvider` (coroutine `acquire`/`renew`/`release`), so it plugs into `aprovider_conformance` and `anext_id()`. It reuses the Postgres lease SQL and semantics of `providers/postgres.py` / `providers/sql.py` (same table, claim order, compare-owner renew/release, `last_ts` stored as max) with asyncpg's `$1..$n` placeholders. All SQL is parameterized (only the validated table name is interpolated); each operation runs as one short transaction; expiry uses the DB clock; `expires_at` = monotonic read before the request + `ttl_s`. asyncpg errors → `ProviderError`; without asyncpg → `MissingExtraError` with the `[asyncpg]` hint, and `import snowflakekit.providers` never imports asyncpg. Default tests: placeholder rewrite and operation flow through a fake connection. Integration (`SNOWFLAKEKIT_TEST_POSTGRES_URL`): `aprovider_conformance` against the compose Postgres, concurrent acquire gets distinct slots. Export from `providers/__init__.py` is done by the Batch 4 integration checklist.
+- **Verify:** `make sprint T="tests/providers/test_asyncpg.py" F="snowflakekit/providers/asyncpg.py"`.
+
 ---
 
 ## I. Batch 5 — Reviews, fixes, release gate
@@ -974,7 +1012,7 @@ to the owner in the hand-off. Reviewers do not edit files.
 |---|---|---|
 | S5.01 | `runtime/sequencer.py`, `runtime/generator.py`, `runtime/fork.py`, `runtime/clock.py` | duplicate IDs under any interleaving (threads, asyncio, 3.14t), waits outside the lock, fork with a held lock, logical-clock bounds |
 | S5.02 | `runtime/lease.py`, `testing/`, `providers/slots.py`, `providers/composite.py` | the fencing deadline is never later than the registry's; heartbeat shutdown; `atexit`; flock across fork |
-| S5.03 | `providers/sql.py`, `postgres.py`, `mysql.py` | claim atomicity under concurrency, isolation levels, DB-clock vs local deadline, injection |
+| S5.03 | `providers/sql.py`, `postgres.py`, `mysql.py`, `asyncpg.py` | claim atomicity under concurrency, isolation levels, DB-clock vs local deadline, injection |
 | S5.04 | `providers/redis.py`, `zookeeper.py`, `etcd.py` | Lua atomicity, cluster hash tags, ZK session states, etcd lease revoke and expiry |
 | S5.05 | `core/layout.py`, `core/config.py`, `presets.py`, `encoding.py`, `core/info.py`, `tests/golden_vectors.json` | the format stability promise: golden vectors match the real systems (check Twitter/Sonyflake vectors against public sources), validation never admits an overflowing layout, codec sortability |
 
@@ -1008,12 +1046,12 @@ Each finding gets a failing test first, then the fix. The owner may waive findin
 
 | Model | Sprints |
 |---|---|
-| **Opus** | S0.01, S0.02, S1.01, S1.08, S1.10, S2.01, S2.02, S2.03, S2.07, S2.08, S3.01, S3.02, S3.03, S3.04, S3.05, S3.06, S5.01–S5.05, S5.11–S5.15 |
+| **Opus** | S0.01, S0.02, S1.01, S1.08, S1.10, S2.01, S2.02, S2.03, S2.07, S2.08, S3.01, S3.02, S3.03, S3.04, S3.05, S3.06, S4.12, S5.01–S5.05, S5.11–S5.15 |
 | Sonnet | S1.02–S1.07, S1.09, S1.11, S2.04, S2.05, S2.06, S2.09, S2.10, S3.07, S3.08, S4.01–S4.11, S5.20, S6.01, S6.02 |
 | Haiku | none (the smallest items, e.g. `runtime/stats.py`, are folded into Batch 0) |
 
 Opus sprints that get an independent review (Batch 5): S1.01, S1.08, S1.10, S2.01, S2.02,
-S2.03, S2.07, S2.08, S3.01, S3.02, S3.03, S3.04, S3.05, S3.06. S0.01/S0.02 are reviewed by the
+S2.03, S2.07, S2.08, S3.01, S3.02, S3.03, S3.04, S3.05, S3.06, S4.12. S0.01/S0.02 are reviewed by the
 owner at the Batch 0 gate and their format parts again in S5.05.
 
 ---

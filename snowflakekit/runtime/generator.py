@@ -101,7 +101,9 @@ class SnowflakeGenerator:
         # Everything below is guarded by self._lock.
         self._lock = threading.Lock()
         self._state = SequencerState()
-        self._generation = 0  # holder generation of the installed lease; 0 = none
+        # The installed lease. Compared by identity with ``holder.peek()``, so
+        # the IDs in use always belong to the lease the holder hands out now.
+        self._lease: Lease | None = None
         self._node_id = 0
         self._worker_id = 0
         self._base = 0  # (node << node_shift) | (worker << worker_shift)
@@ -113,10 +115,9 @@ class SnowflakeGenerator:
 
         if is_static:
             # Static leases are known now: validate the IDs at construction.
-            generation = holder.generation
             lease = holder.peek()
             if lease is not None:
-                self._install(lease, generation)
+                self._install(lease)
         _fork.register(self)
 
     def __repr__(self) -> str:
@@ -154,20 +155,24 @@ class SnowflakeGenerator:
 
     def _ensure_installed(self) -> None:
         with self._lock:
-            if self._generation:
+            self._check_usable()
+            if self._lease is not None:
                 return
-            generation = self._holder.generation
-            lease = self._holder.peek()
-            if lease is None:
+            if not self._sync_lease():
                 raise RuntimeError(
                     "no worker-ID lease yet; call start() or issue an ID first"
                 )
-            self._install(lease, generation)
 
     # -- internals (all called with self._lock held) --------------------------
 
-    def _install(self, lease: Lease, generation: int) -> None:
-        """Switch to ``lease``'s IDs and floor the sequencer at its last time."""
+    def _install(self, lease: Lease) -> None:
+        """Switch to ``lease``'s IDs and floor the sequencer at its last time.
+
+        When the node or worker ID changes, the next ID also moves to a later
+        time unit than every ID issued so far, so IDs stay strictly increasing
+        across the switch (a lower worker ID in the same unit would sort
+        before IDs already issued).
+        """
         node, worker = lease.node_id, lease.worker_id
         if not 0 <= node <= self._max_node:
             raise ConfigError(
@@ -178,14 +183,25 @@ class SnowflakeGenerator:
                 f"worker_id {worker} out of range 0..{self._max_worker}",
                 field="worker_id",
             )
+        state = self._state
+        same_ids = self._lease is not None and (node, worker) == (
+            self._node_id,
+            self._worker_id,
+        )
+        if self._lease is not None and not same_ids:
+            apply_floor(state, state.last_unit, self._step_cfg)
         last_ts = lease.last_timestamp_ms
         if last_ts is not None and last_ts >= self._epoch_ms:
             unit = (last_ts - self._epoch_ms) // self._unit_ms
-            apply_floor(self._state, unit, self._step_cfg)
+            # Same IDs (a renewal, or the same slot again): a floor equal to
+            # our own last unit is our own timestamp, so only a later one
+            # moves us. Otherwise every renewal would skip the rest of a unit.
+            if not same_ids or unit > state.last_unit:
+                apply_floor(state, unit, self._step_cfg)
         self._node_id = node
         self._worker_id = worker
         self._base = (node << self._node_shift) | (worker << self._worker_shift)
-        self._generation = generation
+        self._lease = lease
 
     def _check_usable(self) -> None:
         if self._closed:
@@ -197,23 +213,24 @@ class SnowflakeGenerator:
             self._forked = False
 
     def _sync_lease(self) -> bool:
-        """Install the holder's current lease if it is newer.
+        """Install the holder's current lease if it is not the installed one.
+
+        The lease object returned by ``peek()`` decides, not the holder's
+        ``generation``: a counter read next to the lease can pair an old
+        number with a new lease (the holder bumps one, then swaps the other),
+        and the generator would keep issuing with the previous lease's IDs.
+        A renewal hands out a new object with the same IDs; reinstalling it
+        costs a range check and a no-op floor.
 
         Returns:
             False if the holder has no usable lease (call ``ensure`` outside
             the lock and retry).
         """
-        holder = self._holder
-        # Read the generation before the lease: if a new lease is installed
-        # in between, we pair the new lease with the old number and simply
-        # install it again next time. The other order could pair an old lease
-        # with the new number and never switch.
-        generation = holder.generation
-        lease = holder.peek()
+        lease = self._holder.peek()
         if lease is None:
             return False
-        if generation != self._generation:
-            self._install(lease, generation)
+        if lease is not self._lease:
+            self._install(lease)
         return True
 
     def _attempt(self) -> int | Wait | object:
@@ -472,13 +489,20 @@ class SnowflakeGenerator:
             )
 
     def _after_fork_in_child(self) -> None:
-        """Reset the lock and mark the generator as forked.
+        """Reset the lock and drop the parent's lease.
 
         Runs in the child right after ``os.fork()``. The parent's lock may
         have been held by a thread that does not exist in the child, so it is
-        replaced, not acquired. The next call raises
-        :class:`ForkedGeneratorError` for static IDs, or re-acquires the
-        lease for lease providers.
+        replaced, not acquired. For static IDs the next call raises
+        :class:`ForkedGeneratorError`. For lease providers the holder drops
+        the parent's lease here, without releasing it (the parent still owns
+        it), so neither an ID nor ``close()`` in the child can use it; the
+        next call acquires a new lease. If that reset fails, it is retried
+        before the next ID.
         """
         self._lock = threading.Lock()
         self._forked = True
+        if not self._static:
+            self._lease = None
+            self._holder.after_fork_in_child()
+            self._forked = False

@@ -74,6 +74,7 @@ from ..errors import (
     ProviderError,
     SnowflakeError,
 )
+from ..runtime import fork as _fork
 from ..runtime.clock import SystemClock
 from .base import Lease, SlotTarget, slot_capacity, split_slot
 
@@ -354,6 +355,11 @@ class SqlLeaseProvider:
         self.owner = owner
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._need_table = create_table
+        self._table_lock = threading.Lock()
+        _fork.register(self)
+
+    def _after_fork_in_child(self) -> None:
+        """Replace the table lock: a parent thread may have held it at fork."""
         self._table_lock = threading.Lock()
 
     def __repr__(self) -> str:

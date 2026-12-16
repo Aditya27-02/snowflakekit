@@ -30,14 +30,15 @@ dependencies = []
 settings = ["pydantic>=2.7", "pydantic-settings>=2.4"]
 pydantic = ["pydantic>=2.7"]
 redis = ["redis>=5"]
-postgres = ["psycopg>=3.1"]
+postgres = ["psycopg[binary]>=3.1"]
+asyncpg = ["asyncpg>=0.30"]
 mysql = ["PyMySQL>=1.1"]
 zookeeper = ["kazoo>=2.11"]
 etcd = ["etcd3gw>=2"]
 sqlalchemy = ["sqlalchemy>=2.0"]
 django = ["django>=5.2"]
 tortoise = ["tortoise-orm>=1.0"]
-all = ["snowflakekit[settings,pydantic,redis,postgres,mysql,zookeeper,etcd,sqlalchemy,django,tortoise]"]
+all = ["snowflakekit[settings,pydantic,redis,postgres,asyncpg,mysql,zookeeper,etcd,sqlalchemy,django,tortoise]"]
 
 [project.scripts]
 snowflakekit = "snowflakekit.cli:main"
@@ -101,5 +102,5 @@ strict = true
 files = ["snowflakekit"]
 
 [[tool.mypy.overrides]]
-module = ["kazoo.*", "etcd3gw.*", "pymysql.*", "django.*", "tortoise.*"]
+module = ["kazoo.*", "etcd3gw.*", "pymysql.*", "asyncpg.*", "django.*", "tortoise.*"]
 ignore_missing_imports = true

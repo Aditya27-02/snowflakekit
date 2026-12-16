@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import os
 import threading
 import warnings
 import weakref
@@ -118,6 +119,18 @@ class StaticLeaseManager:
         return 1, 0
 
 
+def _min_fence_s(config: SnowflakeConfig) -> float:
+    """Smallest safe fence margin for ``config``, in seconds.
+
+    The last ID before the fence can carry a timestamp up to one time unit
+    (plus the ``logical`` policy's lead) past the fence. The next holder
+    starts after the backend deadline, so the margin must cover that span,
+    or both holders could issue IDs in the same time unit.
+    """
+    lead_ms = config.max_backwards_ms if config.clock_backwards == "logical" else 0
+    return (config.time_unit_ms + lead_ms) / 1000
+
+
 class _Current:
     """One installed lease plus its fence and heartbeat timing (immutable).
 
@@ -127,7 +140,7 @@ class _Current:
 
     __slots__ = ("fence_at", "lease", "renew_every", "renewed_at")
 
-    def __init__(self, lease: Lease, obtained_at: float) -> None:
+    def __init__(self, lease: Lease, obtained_at: float, min_fence_s: float) -> None:
         self.lease = lease
         self.renewed_at = obtained_at
         if lease.expires_at is None:
@@ -137,7 +150,7 @@ class _Current:
             ttl = lease.ttl_s
             if ttl is None:
                 ttl = max(lease.expires_at - obtained_at, 0.0)
-            self.fence_at = lease.expires_at - ttl / 5
+            self.fence_at = lease.expires_at - max(ttl / 5, min_fence_s)
             self.renew_every = ttl / 3
 
 
@@ -191,10 +204,18 @@ class LeaseManager:
     """Heartbeat and self-fencing lease engine for expiring providers.
 
     Self-fencing: :meth:`peek` stops handing out the lease ``ttl_s / 5``
-    seconds before its local deadline (``Lease.expires_at``, measured on
+    seconds (at least one time unit, plus the ``logical`` lead) before its
+    local deadline (``Lease.expires_at``, measured on
     ``clock.monotonic()`` and never later than the backend's deadline). So the
     generator stops issuing IDs before another process can take the slot, even
     if every renewal fails.
+
+    A provider may also define ``lease_fenced(lease) -> bool``: a check with
+    no I/O and no blocking that :meth:`peek` calls on every ID. Returning
+    True fences the lease at once, before its deadline. The ZooKeeper
+    provider uses it to stop IDs as soon as its connection is suspended or
+    its session is lost, since the server may have negotiated a shorter
+    session than the local deadline assumes.
 
     The heartbeat renews every ``ttl_s / 3``. For a sync provider it is a
     daemon thread; for an async provider it is an asyncio task created by
@@ -229,12 +250,18 @@ class LeaseManager:
         self._heartbeat = heartbeat
         self._on_renew_failure = on_renew_failure
         self._is_async = is_async_provider(provider)
+        fenced = getattr(provider, "lease_fenced", None)
+        self._lease_fenced: Callable[[Lease], bool] | None = (
+            fenced if callable(fenced) else None
+        )
         self._cur: _Current | None = None
         self._generation = 0
         self._last_ts = -1
         self._acquisitions = 0
         self._renew_failures = 0
         self._closed = False
+        self._min_fence_s = _min_fence_s(config)
+        self._pid = os.getpid()
         self._interval: float = 1.0
         self._lock = threading.Lock()
         self._alock: asyncio.Lock | None = None
@@ -258,15 +285,19 @@ class LeaseManager:
         """Return the lease if outside the fence margin; no I/O.
 
         Returns:
-            The lease, or None if there is none, the manager is closed, or
-            ``clock.monotonic() >= expires_at - ttl_s / 5``.
+            The lease, or None if there is none, the provider's
+            ``lease_fenced(lease)`` is True, or
+            ``clock.monotonic() >= expires_at - max(ttl_s / 5, time unit)``.
         """
         cur = self._cur
         if cur is None:
             return None
-        if cur.fence_at is None or self._clock.monotonic() < cur.fence_at:
-            return cur.lease
-        return None
+        if cur.fence_at is not None and self._clock.monotonic() >= cur.fence_at:
+            return None
+        fenced = self._lease_fenced
+        if fenced is not None and fenced(cur.lease):
+            return None
+        return cur.lease
 
     def note_issued(self, timestamp_ms: int) -> None:
         """Record the time of an issued ID (O(1); no lock, no I/O)."""
@@ -290,7 +321,7 @@ class LeaseManager:
             self._acquisitions += 1
         if lease.last_timestamp_ms is not None:
             self.note_issued(lease.last_timestamp_ms)
-        cur = _Current(lease, obtained_at)
+        cur = _Current(lease, obtained_at, self._min_fence_s)
         if cur.renew_every is not None and cur.renew_every > 0:
             self._interval = cur.renew_every
         self._cur = cur
@@ -318,6 +349,17 @@ class LeaseManager:
         if self._closed:
             raise RuntimeError("LeaseManager is closed")
 
+    def _check_fork(self) -> None:
+        """Drop an inherited lease if this is a forked child.
+
+        Covers managers whose generator's after-fork hook did not run (or that
+        are used without a generator): a child must never renew or release
+        the parent's lease, and ``atexit`` runs ``close()`` in children too.
+        Called before taking any lock, since the parent's may be held.
+        """
+        if os.getpid() != self._pid:
+            self.after_fork_in_child()
+
     # -- sync path -----------------------------------------------------------
 
     def ensure(self) -> Lease:
@@ -336,6 +378,7 @@ class LeaseManager:
         if self._is_async:
             raise TypeError("async worker-ID provider: use aensure()")
         provider = cast("WorkerIdProvider", self._provider)
+        self._check_fork()
         failure: BaseException | None = None
         try:
             with self._lock:
@@ -376,8 +419,8 @@ class LeaseManager:
         lease = self.peek()
         if lease is None:
             raise LeaseExpiredError(
-                "worker-ID lease arrived inside its fence window "
-                "(backend too slow for ttl_s)"
+                "worker-ID lease arrived inside its fence window (backend too "
+                "slow for ttl_s, or ttl_s / 5 shorter than one time unit)"
             )
         return lease
 
@@ -419,6 +462,7 @@ class LeaseManager:
     def _tick(self) -> bool:
         """One heartbeat step; return False if a renewal failed."""
         provider = cast("WorkerIdProvider", self._provider)
+        self._check_fork()
         failure: BaseException | None = None
         with self._lock:
             cur = self._cur
@@ -453,6 +497,7 @@ class LeaseManager:
             RuntimeError: Called inside a running event loop with an async
                 provider holding a lease; use :meth:`aclose`.
         """
+        self._check_fork()
         if self._is_async and self._cur is not None:
             try:
                 asyncio.get_running_loop()
@@ -492,6 +537,7 @@ class LeaseManager:
         exist in the child, so it is forgotten; the next :meth:`ensure`
         acquires a new lease (generation + 1) and starts a new heartbeat.
         """
+        self._pid = os.getpid()
         self._lock = threading.Lock()
         self._alock = None
         self._stop = threading.Event()
@@ -518,6 +564,7 @@ class LeaseManager:
         if not self._is_async:
             return await asyncio.to_thread(self.ensure)
         provider = cast("AsyncWorkerIdProvider", self._provider)
+        self._check_fork()
         failure: BaseException | None = None
         try:
             async with self._async_lock():
@@ -578,6 +625,7 @@ class LeaseManager:
     async def _atick(self) -> bool:
         """One async heartbeat step; return False if a renewal failed."""
         provider = cast("AsyncWorkerIdProvider", self._provider)
+        self._check_fork()
         failure: BaseException | None = None
         async with self._async_lock():
             cur = self._cur
@@ -607,6 +655,7 @@ class LeaseManager:
         if not self._is_async:
             await asyncio.to_thread(self.close)
             return
+        self._check_fork()
         self._closed = True
         self._stop.set()
         task = self._task
