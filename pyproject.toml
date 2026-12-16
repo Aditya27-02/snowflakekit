@@ -56,6 +56,9 @@ dev = [
     "fastapi>=0.168.1",
     "httpx2>=2.18.1",
 ]
+bench = [
+    "pytest-codspeed==5.1.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/Iamsdt/snowflakekit"

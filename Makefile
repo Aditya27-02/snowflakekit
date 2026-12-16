@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help install hooks test test-integration lint sprint services-up services-down build check clean release
+.PHONY: help install hooks test bench test-integration lint sprint services-up services-down build check clean release
 
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
 COMPOSE := docker compose -f compose.test.yml
@@ -15,6 +15,9 @@ hooks: ## Install the git pre-commit hooks
 
 test: ## Run the unit test suite (integration tests are deselected)
 	uv run pytest
+
+bench: ## Run the regression benchmarks locally (pytest-codspeed)
+	uv run --group bench pytest benchmarks/test_regression.py
 
 test-integration: ## Run integration tests (needs `make services-up` and SNOWFLAKEKIT_TEST_* URLs)
 	uv run pytest -m integration
