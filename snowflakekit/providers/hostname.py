@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ..config import SnowflakeConfig
+    from ..core.config import SnowflakeConfig
     from .base import Lease, SlotTarget
 
 __all__ = ["HostnameHashProvider"]

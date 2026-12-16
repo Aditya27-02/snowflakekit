@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from kazoo.client import KazooClient
 
-    from ..clock import Clock
-    from ..config import SnowflakeConfig
+    from ..core.config import SnowflakeConfig
+    from ..runtime.clock import Clock
     from .base import Lease, SlotTarget
 
 __all__ = ["ZooKeeperProvider"]

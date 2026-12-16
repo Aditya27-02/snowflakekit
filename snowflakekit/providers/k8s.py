@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ..config import SnowflakeConfig
+    from ..core.config import SnowflakeConfig
     from .base import Lease, SlotTarget
 
 __all__ = ["K8sOrdinalProvider"]

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal, get_args
 
-from .errors import ConfigError, SnowflakeLayoutWarning
+from ..errors import ConfigError, SnowflakeLayoutWarning
 from .layout import Layout, SegmentKind
 
 if TYPE_CHECKING:
@@ -296,7 +296,7 @@ class SnowflakeConfig:
         clock: ClockKind = "system",
     ) -> SnowflakeConfig:
         """Twitter layout; see :func:`snowflakekit.presets.twitter`."""
-        from . import presets
+        from .. import presets
 
         return presets.twitter(
             epoch_ms=epoch_ms,
@@ -319,7 +319,7 @@ class SnowflakeConfig:
         clock: ClockKind = "system",
     ) -> SnowflakeConfig:
         """Sonyflake layout; see :func:`snowflakekit.presets.sonyflake`."""
-        from . import presets
+        from .. import presets
 
         return presets.sonyflake(
             epoch_ms=epoch_ms,
@@ -342,7 +342,7 @@ class SnowflakeConfig:
         clock: ClockKind = "system",
     ) -> SnowflakeConfig:
         """Discord layout; see :func:`snowflakekit.presets.discord`."""
-        from . import presets
+        from .. import presets
 
         return presets.discord(
             epoch_ms=epoch_ms,
@@ -365,7 +365,7 @@ class SnowflakeConfig:
         clock: ClockKind = "system",
     ) -> SnowflakeConfig:
         """Instagram layout; see :func:`snowflakekit.presets.instagram`."""
-        from . import presets
+        from .. import presets
 
         return presets.instagram(
             epoch_ms=epoch_ms,
@@ -388,7 +388,7 @@ class SnowflakeConfig:
         clock: ClockKind = "system",
     ) -> SnowflakeConfig:
         """Mastodon layout; see :func:`snowflakekit.presets.mastodon`."""
-        from . import presets
+        from .. import presets
 
         return presets.mastodon(
             epoch_ms=epoch_ms,
@@ -411,7 +411,7 @@ class SnowflakeConfig:
         clock: ClockKind = "system",
     ) -> SnowflakeConfig:
         """53-bit JavaScript-safe layout; see :func:`snowflakekit.presets.js_safe`."""
-        from . import presets
+        from .. import presets
 
         return presets.js_safe(
             epoch_ms=epoch_ms,
@@ -434,7 +434,7 @@ class SnowflakeConfig:
         clock: ClockKind = "system",
     ) -> SnowflakeConfig:
         """32-bit demo layout; see :func:`snowflakekit.presets.bits32`."""
-        from . import presets
+        from .. import presets
 
         return presets.bits32(
             epoch_ms=epoch_ms,
@@ -457,7 +457,7 @@ class SnowflakeConfig:
         clock: ClockKind = "system",
     ) -> SnowflakeConfig:
         """48-bit layout; see :func:`snowflakekit.presets.bits48`."""
-        from . import presets
+        from .. import presets
 
         return presets.bits48(
             epoch_ms=epoch_ms,
@@ -480,7 +480,7 @@ class SnowflakeConfig:
         clock: ClockKind = "system",
     ) -> SnowflakeConfig:
         """96-bit layout; see :func:`snowflakekit.presets.bits96`."""
-        from . import presets
+        from .. import presets
 
         return presets.bits96(
             epoch_ms=epoch_ms,
@@ -507,7 +507,7 @@ class SnowflakeConfig:
             environ: Variables to read; defaults to ``os.environ``.
             **overrides: Field values that win over the environment.
         """
-        from ._sources import from_env
+        from .sources import from_env
 
         return from_env(prefix, environ, **overrides)
 
@@ -518,6 +518,6 @@ class SnowflakeConfig:
         Args:
             data: A mapping of field names (plus ``preset``), or any object.
         """
-        from ._sources import from_mapping
+        from .sources import from_mapping
 
         return from_mapping(data)

@@ -15,8 +15,8 @@ from snowflakekit import (
     Segment,
     SnowflakeConfig,
 )
-from snowflakekit.info import SnowflakeInfo, parse_with
-from snowflakekit.layout import SEGMENT_KINDS, SegmentKind
+from snowflakekit.core.info import SnowflakeInfo, parse_with
+from snowflakekit.core.layout import SEGMENT_KINDS, SegmentKind
 
 DISCORD_EPOCH_MS = 1420070400000
 
@@ -249,7 +249,7 @@ def test_describe_delegates_to_layout(monkeypatch: pytest.MonkeyPatch) -> None:
         calls.append((layout, epoch_ms, now_ms))
         return "report"
 
-    monkeypatch.setattr("snowflakekit.report.build_report", fake_build_report)
+    monkeypatch.setattr("snowflakekit.core.report.build_report", fake_build_report)
     config = SnowflakeConfig()
     assert config.describe(now_ms=123) == "report"  # type: ignore[comparison-overlap]
     assert calls == [(config.layout, DEFAULT_EPOCH_MS, 123)]

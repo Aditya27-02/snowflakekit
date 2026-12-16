@@ -7,8 +7,8 @@ import os
 from collections.abc import Mapping
 from typing import Any
 
+from ..errors import ConfigError
 from .config import SnowflakeConfig
-from .errors import ConfigError
 
 __all__ = ["from_env", "from_mapping"]
 
@@ -51,7 +51,7 @@ def _build(preset: object, values: dict[str, Any]) -> SnowflakeConfig:
     if preset is None:
         base = SnowflakeConfig()
     else:
-        from . import presets
+        from .. import presets
 
         kwargs = {"epoch_ms": values["epoch_ms"]} if "epoch_ms" in values else {}
         try:

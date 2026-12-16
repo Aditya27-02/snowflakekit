@@ -8,10 +8,10 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-import snowflakekit.info as info_mod
-from snowflakekit.config import SnowflakeConfig
+import snowflakekit.core.info as info_mod
+from snowflakekit.core.config import SnowflakeConfig
+from snowflakekit.core.info import compose, parse
 from snowflakekit.errors import ConfigError, DecodeError
-from snowflakekit.info import compose, parse
 
 CFG = SnowflakeConfig(epoch_ms=1_000_000)
 

@@ -27,10 +27,6 @@ from snowflakekit import (
     errors,
     presets,
 )
-from snowflakekit._fork import register
-from snowflakekit._lease import LeaseManager, StaticLeaseManager, make_lease_holder
-from snowflakekit._state import SequencerState
-from snowflakekit.clock import Clock
 from snowflakekit.providers.base import (
     CallableProvider,
     StaticProvider,
@@ -39,6 +35,14 @@ from snowflakekit.providers.base import (
     slot_capacity,
     split_slot,
 )
+from snowflakekit.runtime.clock import Clock
+from snowflakekit.runtime.fork import register
+from snowflakekit.runtime.lease import (
+    LeaseManager,
+    StaticLeaseManager,
+    make_lease_holder,
+)
+from snowflakekit.runtime.sequencer import SequencerState
 from snowflakekit.testing import FakeClock
 
 # -- public names ------------------------------------------------------------
@@ -107,13 +111,13 @@ def test_providers_package_lazy_exports() -> None:
 def test_other_modules_import() -> None:
     for name in (
         "snowflakekit.cli",
-        "snowflakekit.contrib",
-        "snowflakekit.contrib.pydantic",
-        "snowflakekit.contrib.sqlalchemy",
-        "snowflakekit._sources",
-        "snowflakekit._state",
-        "snowflakekit._fork",
-        "snowflakekit._lease",
+        "snowflakekit.integrations",
+        "snowflakekit.integrations.pydantic",
+        "snowflakekit.integrations.sqlalchemy",
+        "snowflakekit.core.sources",
+        "snowflakekit.runtime.sequencer",
+        "snowflakekit.runtime.fork",
+        "snowflakekit.runtime.lease",
         "snowflakekit.testing",
     ):
         importlib.import_module(name)

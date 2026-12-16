@@ -10,7 +10,13 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from snowflakekit import SnowflakeConfig
-from snowflakekit._state import (
+from snowflakekit.core.config import ClockPolicy
+from snowflakekit.errors import (
+    ClockMovedBackwardsError,
+    EpochInFutureError,
+    TimeExhaustedError,
+)
+from snowflakekit.runtime.sequencer import (
     Issue,
     SequencerState,
     StepConfig,
@@ -19,12 +25,6 @@ from snowflakekit._state import (
     skew_ms,
     step,
     step_batch,
-)
-from snowflakekit.config import ClockPolicy
-from snowflakekit.errors import (
-    ClockMovedBackwardsError,
-    EpochInFutureError,
-    TimeExhaustedError,
 )
 from snowflakekit.testing import FakeClock
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Literal
 
-from .errors import ConfigError, DecodeError
+from ..errors import ConfigError, DecodeError
 
 if TYPE_CHECKING:
     from .report import LayoutReport

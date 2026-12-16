@@ -8,7 +8,6 @@ from dataclasses import replace
 import pytest
 
 from snowflakekit import SnowflakeConfig
-from snowflakekit.clock import SystemClock
 from snowflakekit.errors import (
     LeaseLostError,
     NoWorkerIdAvailableError,
@@ -21,6 +20,7 @@ from snowflakekit.providers.base import (
     WorkerIdProvider,
     slot_capacity,
 )
+from snowflakekit.runtime.clock import SystemClock
 from snowflakekit.testing import (
     FakeClock,
     MemoryProvider,

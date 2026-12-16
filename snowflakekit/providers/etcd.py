@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from etcd3gw.client import Etcd3Client
 
-    from ..clock import Clock
-    from ..config import SnowflakeConfig
+    from ..core.config import SnowflakeConfig
+    from ..runtime.clock import Clock
     from .base import Lease, SlotTarget
 
 __all__ = ["EtcdProvider"]

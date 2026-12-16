@@ -5,10 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from .errors import ClockMovedBackwardsError, EpochInFutureError, TimeExhaustedError
+from ..errors import ClockMovedBackwardsError, EpochInFutureError, TimeExhaustedError
 
 if TYPE_CHECKING:
-    from .config import ClockPolicy, SnowflakeConfig
+    from ..core.config import ClockPolicy, SnowflakeConfig
 
 __all__ = [
     "Issue",

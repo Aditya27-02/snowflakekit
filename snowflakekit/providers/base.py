@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, runtime_checkable
 
 if TYPE_CHECKING:
-    from ..config import SnowflakeConfig
+    from ..core.config import SnowflakeConfig
 
 __all__ = [
     "AsyncWorkerIdProvider",

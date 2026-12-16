@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Literal
 
-from .config import (
+from .core.config import (
     DEFAULT_EPOCH_MS,
     DISCORD_EPOCH_MS,
     MASTODON_EPOCH_MS,
@@ -15,8 +15,8 @@ from .config import (
     ClockPolicy,
     SnowflakeConfig,
 )
+from .core.layout import SegmentKind
 from .errors import ConfigError
-from .layout import SegmentKind
 
 __all__ = [
     "DISCORD_EPOCH_MS",

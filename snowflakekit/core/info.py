@@ -5,9 +5,9 @@ from __future__ import annotations
 import datetime as dt
 from dataclasses import dataclass, field
 
+from ..errors import ConfigError, DecodeError
+from ..presets import get_preset
 from .config import SnowflakeConfig
-from .errors import ConfigError, DecodeError
-from .presets import get_preset
 
 __all__ = ["SnowflakeInfo", "compose", "parse", "parse_with"]
 

@@ -6,8 +6,8 @@ import asyncio
 
 import pytest
 
-from snowflakekit.clock import Clock, MonotonicClock, SystemClock, make_clock
 from snowflakekit.errors import ConfigError
+from snowflakekit.runtime.clock import Clock, MonotonicClock, SystemClock, make_clock
 from snowflakekit.testing import FakeClock
 
 

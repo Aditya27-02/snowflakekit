@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
-from snowflakekit.config import DEFAULT_EPOCH_MS, SnowflakeConfig
+from snowflakekit.core.config import DEFAULT_EPOCH_MS, SnowflakeConfig
+from snowflakekit.core.info import parse_with
 from snowflakekit.errors import ConfigError
-from snowflakekit.info import parse_with
 from snowflakekit.presets import (
     DISCORD_EPOCH_MS,
     PRESETS,

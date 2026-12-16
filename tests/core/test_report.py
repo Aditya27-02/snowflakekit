@@ -7,10 +7,10 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from snowflakekit.config import DEFAULT_EPOCH_MS
+from snowflakekit.core.config import DEFAULT_EPOCH_MS
+from snowflakekit.core.layout import Layout
+from snowflakekit.core.report import build_report
 from snowflakekit.errors import SnowflakeLayoutWarning
-from snowflakekit.layout import Layout
-from snowflakekit.report import build_report
 
 NOW_MS = int(datetime(2026, 12, 17, tzinfo=UTC).timestamp() * 1000)
 DISCORD_EPOCH = 1420070400000

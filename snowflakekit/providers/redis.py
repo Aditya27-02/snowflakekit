@@ -8,8 +8,8 @@ if TYPE_CHECKING:
     import redis
     import redis.asyncio
 
-    from ..clock import Clock
-    from ..config import SnowflakeConfig
+    from ..core.config import SnowflakeConfig
+    from ..runtime.clock import Clock
     from .base import Lease, SlotTarget
 
 __all__ = ["AsyncRedisProvider", "RedisProvider"]

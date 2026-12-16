@@ -6,10 +6,10 @@ import asyncio
 import time
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from .errors import ConfigError
+from ..errors import ConfigError
 
 if TYPE_CHECKING:
-    from .config import ClockKind
+    from ..core.config import ClockKind
 
 __all__ = ["Clock", "MonotonicClock", "SystemClock", "make_clock"]
 

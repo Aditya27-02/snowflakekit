@@ -9,8 +9,8 @@ import warnings
 import pytest
 
 from snowflakekit import SnowflakeConfig
+from snowflakekit.core.layout import Layout
 from snowflakekit.errors import ConfigError, SnowflakeLayoutWarning
-from snowflakekit.layout import Layout
 
 NOW_MS = time.time_ns() // 1_000_000
 

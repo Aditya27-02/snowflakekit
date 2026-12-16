@@ -7,10 +7,10 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Self
 
 if TYPE_CHECKING:
+    from ..core.config import SnowflakeConfig
+    from ..core.info import SnowflakeInfo
+    from ..providers.base import WorkerIds
     from .clock import Clock
-    from .config import SnowflakeConfig
-    from .info import SnowflakeInfo
-    from .providers.base import WorkerIds
     from .stats import GeneratorStats
 
 __all__ = ["SnowflakeGenerator"]

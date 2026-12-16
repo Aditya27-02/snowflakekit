@@ -5,12 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol
 
-from .providers.base import Lease, WorkerIdProvider, WorkerIds, as_provider
+from ..providers.base import Lease, WorkerIdProvider, WorkerIds, as_provider
 
 if TYPE_CHECKING:
+    from ..core.config import SnowflakeConfig
+    from ..providers.base import AsyncWorkerIdProvider
     from .clock import Clock
-    from .config import SnowflakeConfig
-    from .providers.base import AsyncWorkerIdProvider
 
 __all__ = ["LeaseHolder", "LeaseManager", "StaticLeaseManager", "make_lease_holder"]
 

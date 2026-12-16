@@ -9,7 +9,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from snowflakekit import ConfigError, Layout, Segment
-from snowflakekit.layout import SEGMENT_KINDS, SegmentKind
+from snowflakekit.core.layout import SEGMENT_KINDS, SegmentKind
 
 
 def seg(kind: Any, bits: Any) -> Segment:

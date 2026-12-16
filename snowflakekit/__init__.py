@@ -7,8 +7,10 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING
 
 from . import encoding, presets
-from .clock import Clock, MonotonicClock, SystemClock
-from .config import DEFAULT_EPOCH_MS, SnowflakeConfig
+from .core.config import DEFAULT_EPOCH_MS, SnowflakeConfig
+from .core.info import SnowflakeInfo, parse
+from .core.layout import Layout, Segment
+from .core.report import LayoutReport
 from .errors import (
     ClockError,
     ClockMovedBackwardsError,
@@ -27,12 +29,10 @@ from .errors import (
     SnowflakeLayoutWarning,
     TimeExhaustedError,
 )
-from .generator import SnowflakeGenerator
-from .info import SnowflakeInfo, parse
-from .layout import Layout, Segment
 from .providers.base import AsyncWorkerIdProvider, Lease, WorkerIdProvider
-from .report import LayoutReport
-from .stats import GeneratorStats
+from .runtime.clock import Clock, MonotonicClock, SystemClock
+from .runtime.generator import SnowflakeGenerator
+from .runtime.stats import GeneratorStats
 
 if TYPE_CHECKING:
     from .settings import SnowflakeOptions as SnowflakeOptions

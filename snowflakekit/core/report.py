@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from .errors import SnowflakeLayoutWarning
+from ..errors import SnowflakeLayoutWarning
 from .layout import Segment
 
 if TYPE_CHECKING:

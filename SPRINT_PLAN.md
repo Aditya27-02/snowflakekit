@@ -27,7 +27,7 @@ Decisions I made in this plan (flag any you disagree with):
 5. Under the `logical` policy, sequence exhaustion borrows up to `max_backwards_ms` of future time and then **waits**. It raises only when the clock goes backwards beyond the bound.
 6. New in 1.0: a `[mysql]` extra (same SQL lease engine as Postgres) and a `[zookeeper]` extra (`kazoo`). Consul moves to "after 1.0" and gets a docs recipe for a custom provider.
 7. The generic SQL lease engine (stdlib DB-API, with a SQLite dialect) goes in Batch 2. It needs only the provider protocol, and SQLite gives the lease logic real tests with no infrastructure.
-8. The lease/fencing engine (`_lease.py`) goes in **Batch 2**, in parallel with the generator, because both code against a Batch 0 interface. Wiring them end to end (failover, fork) is one Opus sprint in Batch 3.
+8. The lease/fencing engine (`runtime/lease.py`) goes in **Batch 2**, in parallel with the generator, because both code against a Batch 0 interface. Wiring them end to end (failover, fork) is one Opus sprint in Batch 3.
 9. Encoders are **one** sprint. All alphabets share one generic positional codec; per-alphabet sprints would be ~20 lines each.
 10. `[settings]` wires only the core worker-ID strategies (`static`, `env`, `k8s`, `ip`, `slot`, `hostname`). Registry providers are built in code; a `registry_url` setting comes after 1.0.
 11. Integration tests use env-var URLs plus a `compose.test.yml` and CI service containers. There is **no** `testcontainers` dependency.
@@ -74,11 +74,11 @@ Git flow (confirmed by the owner).
    or squash that commit.
 
 Rules for every sprint:
-- The core (`snowflakekit/` minus `settings.py`, `contrib/`, and providers marked as extras) is
+- The core (`snowflakekit/` minus `settings.py`, `integrations/`, and providers marked as extras) is
   **stdlib only**. Extras import their dependency inside the module. On `ImportError` they raise
   `MissingExtraError("... pip install 'snowflakekit[<extra>]'")`.
 - **stdlib `dataclasses` everywhere.** pydantic appears only in `snowflakekit/settings.py` and
-  `snowflakekit/contrib/pydantic.py`.
+  `snowflakekit/integrations/pydantic.py`.
 - Public API: full type hints, no `Any` in public signatures, Google-style docstrings (ruff `D`
   rules are on for `snowflakekit/`), `mypy --strict` clean.
 - Tests are written first. Use pytest; `asyncio_mode = "auto"`; use `hypothesis` where a sprint
@@ -99,22 +99,27 @@ Rules for every sprint:
 ```
 snowflakekit/
   __init__.py        public names (§C.1), lazy __getattr__ for settings     [B0 final; integration sprints only]
+  __main__.py, cli.py  argparse CLI                                           [S4.01]
   py.typed
   errors.py          exceptions and warnings                                  [B0 final]
-  layout.py          Segment, Layout                                          [S0.02 arithmetic, S1.01 validation]
-  report.py          LayoutReport, build_report                               [S1.02]
-  config.py          DEFAULT_EPOCH_MS, SnowflakeConfig                         [S0.02 core, S1.03 validation]
-  presets.py         preset functions, PRESETS, get_preset                     [S1.04]
-  _sources.py        from_env, from_mapping                                   [S1.05]
-  encoding.py        Codec + BASE62, BASE58, BASE36, BASE32 (Crockford), HEX, DECIMAL  [S1.06]
-  info.py            SnowflakeInfo, parse, compose                             [S0.02 core, S1.07]
-  clock.py           Clock protocol, SystemClock, MonotonicClock, make_clock  [B0 System, S1.09]
-  _state.py          pure sequencer state machine + clock policies            [S1.08]
-  stats.py           GeneratorStats                                            [B0 final]
-  generator.py       SnowflakeGenerator                                        [S2.01]
-  _fork.py           at-fork registry                                          [S2.02]
-  _lease.py          StaticLeaseManager (B0), LeaseManager (heartbeat + fencing) [S2.03]
-  testing.py         FakeClock (B0), MemoryRegistry, provider_conformance      [S1.10]
+  encoding.py        Codec + BASE62, BASE58, BASE36, BASE32 (Crockford), HEX, DECIMAL  [S1.06]  (public)
+  presets.py         preset functions, PRESETS, get_preset                     [S1.04]  (public)
+  settings.py        SnowflakeOptions, SnowflakeSettings      [settings]       [S3.07]  (public)
+  core/              pure data + arithmetic, no I/O (internal; import via snowflakekit)
+    __init__.py      (docstring only)
+    layout.py        Segment, Layout                                          [S0.02 arithmetic, S1.01 validation]
+    report.py        LayoutReport, build_report                               [S1.02]
+    config.py        DEFAULT_EPOCH_MS, SnowflakeConfig                         [S0.02 core, S1.03 validation]
+    info.py          SnowflakeInfo, parse, compose                             [S0.02 core, S1.07]
+    sources.py       from_env, from_mapping                 [S1.05]
+  runtime/           ID generation machinery (internal)
+    __init__.py      (docstring only)
+    clock.py         Clock protocol, SystemClock, MonotonicClock, make_clock  [B0 System, S1.09]
+    sequencer.py     pure sequencer state machine + clock policies [S1.08]
+    stats.py         GeneratorStats                                            [B0 final]
+    generator.py     SnowflakeGenerator                                        [S2.01]
+    fork.py          at-fork registry                           [S2.02]
+    lease.py         StaticLeaseManager (B0), LeaseManager (heartbeat + fencing) [S2.03]
   providers/
     __init__.py      lazy re-exports                                           [B0 final]
     base.py          Lease, protocols, StaticProvider, CallableProvider, as_provider, slot helpers [B0 final]
@@ -130,15 +135,25 @@ snowflakekit/
     mysql.py         MYSQL dialect, MySQLProvider             [mysql]          [S3.04]
     zookeeper.py     ZooKeeperProvider                        [zookeeper]      [S3.05]
     etcd.py          EtcdProvider                             [etcd]           [S3.06]
-  settings.py        SnowflakeOptions, SnowflakeSettings      [settings]       [S3.07]
-  contrib/__init__.py  (empty)
-  contrib/pydantic.py  SnowflakeId annotated type             [pydantic]       [S4.02]
-  contrib/sqlalchemy.py snowflake_column helpers              [sqlalchemy]     [S4.03]
-  cli.py, __main__.py  argparse CLI                                            [S4.01]
+  integrations/      optional third-party integrations
+    __init__.py      (docstring only)
+    pydantic.py      SnowflakeId annotated type             [pydantic]       [S4.02]
+    sqlalchemy.py    snowflake_column helpers              [sqlalchemy]     [S4.03]
+  testing/           public test helpers (__init__ re-exports the public names)
+    __init__.py      FakeClock, MemoryRegistry, MemoryProvider, provider_conformance, aprovider_conformance
+    clock.py         FakeClock                                                 [B0 final]
+    registry.py      MemoryRegistry, MemoryProvider                            [S1.10]
+    conformance.py   provider_conformance, aprovider_conformance               [S1.10]
 tests/
   conftest.py        shared fixtures (B0 final)
   fakes/             per-backend fakes, one file per owning sprint
+  core/              tests for snowflakekit/core (test_core_arithmetic, test_layout_validation, test_report, test_config, test_info, test_sources)
+  runtime/           tests for snowflakekit/runtime (test_clock, test_sequencer, test_generator*, test_fork_registry, test_lease_manager, test_failover, test_fork_e2e)
   providers/         provider tests, one file per owning sprint
+  integrations/      test_pydantic.py, test_sqlalchemy.py
+  testing/           test_testing.py
+  (top level)        test_contracts, test_encoding, test_presets, test_settings, test_cli, test_docs_examples, test_integration_b*.py, golden_vectors.json
+  each subdirectory has an empty __init__.py; pytest rootdir is the repo root
 docs/                plain Markdown guides (S4.04, S4.05, S4.06)
 examples/            fastapi_app.py, sqlalchemy_app.py (S4.02, S4.03)
 compose.test.yml     redis, postgres, mysql, zookeeper, etcd for integration tests (B0)
@@ -195,7 +210,7 @@ class SnowflakeLayoutWarning(UserWarning): ...
 class InsecureWorkerIdWarning(UserWarning): ...
 ```
 
-### C.3 `layout.py`
+### C.3 `core/layout.py`
 
 ```python
 SegmentKind = Literal["time", "node", "worker", "sequence"]
@@ -230,7 +245,7 @@ class Layout:
     def _validate(self) -> None                     # S1.01 (B0: no-op)
 ```
 
-### C.4 `report.py`
+### C.4 `core/report.py`
 
 ```python
 @dataclass(frozen=True, slots=True)
@@ -257,7 +272,7 @@ class LayoutReport:
 def build_report(layout: Layout, epoch_ms: int, *, now_ms: int | None = None, warn: bool = False) -> LayoutReport  # S1.02
 ```
 
-### C.5 `config.py`
+### C.5 `core/config.py`
 
 ```python
 DEFAULT_EPOCH_MS: Final[int] = 1723323246031      # never change this value
@@ -297,9 +312,9 @@ class SnowflakeConfig:
         # each: same keyword params as the presets.py function; body: `from . import presets; return presets.<name>(...)`
     @classmethod
     def from_env(cls, prefix: str = "SNOWFLAKEKIT_", environ: Mapping[str, str] | None = None,
-                 **overrides: int | str | bool) -> SnowflakeConfig     # delegates _sources.from_env
+                 **overrides: int | str | bool) -> SnowflakeConfig     # delegates core/sources.py:from_env
     @classmethod
-    def from_mapping(cls, data: Mapping[str, object] | object) -> SnowflakeConfig  # delegates _sources.from_mapping
+    def from_mapping(cls, data: Mapping[str, object] | object) -> SnowflakeConfig  # delegates core/sources.py:from_mapping
 ```
 
 ### C.6 `presets.py` (signatures; bodies S1.04)
@@ -316,7 +331,7 @@ PRESETS: Mapping[PresetName, Callable[..., SnowflakeConfig]]   # B0 impl (maps t
 def get_preset(name: str, **overrides: int | str) -> SnowflakeConfig  # B0 impl: ConfigError(field="preset") listing valid names
 ```
 
-### C.7 `info.py`
+### C.7 `core/info.py`
 
 ```python
 @dataclass(frozen=True, slots=True)
@@ -336,7 +351,7 @@ def parse(value: int | str, *, preset: str | None = None, config: SnowflakeConfi
 def compose(config: SnowflakeConfig, *, timestamp_ms: int, node_id: int = 0, worker_id: int = 0, sequence: int = 0) -> int  # S1.07
 ```
 
-### C.8 `clock.py` and `testing.FakeClock`
+### C.8 `runtime/clock.py` and `testing.FakeClock` (`testing/clock.py`)
 
 ```python
 class Clock(Protocol):
@@ -350,7 +365,7 @@ class MonotonicClock:                  # S1.09
     def __init__(self, *, base: Clock | None = None) -> None
 def make_clock(kind: ClockKind) -> Clock   # S1.09 (B0: returns SystemClock for "system", stub for "monotonic")
 
-# snowflakekit/testing.py (B0 impl for FakeClock)
+# snowflakekit/testing/clock.py (B0 impl for FakeClock; re-exported by snowflakekit.testing)
 class FakeClock:
     def __init__(self, now_ms: int = 1_767_225_600_000, monotonic: float = 1000.0) -> None  # 2026-01-01 UTC
     def now_ms(self) -> int; def monotonic(self) -> float
@@ -362,7 +377,7 @@ class FakeClock:
     # thread-safe (internal threading.Lock)
 ```
 
-### C.9 `_state.py` (dataclasses B0, functions S1.08)
+### C.9 `runtime/sequencer.py` (dataclasses B0, functions S1.08)
 
 ```python
 @dataclass(slots=True)
@@ -393,7 +408,7 @@ def step_batch(state: SequencerState, now_ms: int, n: int, cfg: StepConfig) -> t
 def apply_floor(state: SequencerState, unit: int, cfg: StepConfig) -> None   # lease handover
 ```
 
-### C.10 `stats.py` (impl, final)
+### C.10 `runtime/stats.py` (impl, final)
 
 ```python
 @dataclass(frozen=True, slots=True)
@@ -458,7 +473,7 @@ def split_slot(slot: int, config: SnowflakeConfig, target: SlotTarget) -> tuple[
 6. Providers take `clock: Clock | None = None` (default `SystemClock()`) for testability.
 7. No provider issues IDs or touches generator state.
 
-### C.12 `_lease.py`
+### C.12 `runtime/lease.py`
 
 ```python
 class LeaseHolder(Protocol):              # what the generator calls
@@ -484,15 +499,15 @@ def make_lease_holder(worker_ids: WorkerIds, config: SnowflakeConfig, clock: Clo
     # B0 impl: static -> (StaticLeaseManager, True); provider -> (LeaseManager, False)
 ```
 
-### C.13 `_fork.py` and `generator.py`
+### C.13 `runtime/fork.py` and `runtime/generator.py`
 
 ```python
-# _fork.py
+# runtime/fork.py
 class ForkAware(Protocol):
     def _after_fork_in_child(self) -> None: ...
 def register(obj: ForkAware) -> None      # B0: no-op stub that must not raise; S2.02 real impl (weakref)
 
-# generator.py
+# runtime/generator.py
 class SnowflakeGenerator:
     def __init__(self, config: SnowflakeConfig | None = None, *, worker_ids: WorkerIds = None,
                  clock: Clock | None = None, on_clock_skew: Callable[[int], None] | None = None) -> None
@@ -558,14 +573,14 @@ class SnowflakeGenerator:
 
 ### S0.02 Core arithmetic: Layout, config → layout, parse — **Opus**
 - **Goal:** the bit-format core that every Batch 1 sprint needs working: pack/unpack, flat config → `Layout`, `parse`.
-- **Owned files:** `snowflakekit/layout.py`, `snowflakekit/config.py`, `snowflakekit/info.py`, `tests/test_core_arithmetic.py`.
+- **Owned files:** `snowflakekit/core/layout.py`, `snowflakekit/core/config.py`, `snowflakekit/core/info.py`, `tests/core/test_core_arithmetic.py`.
 - **Depends on:** S0.01.
 - **Acceptance:**
   - `Layout.__post_init__` precomputes shifts (sum of bits of less-significant segments) and masks; `pack`/`unpack`/`bits`/`shift`/`max_value`/`total_bits`/`from_bits` implemented. `_validate` stays a no-op.
   - `SnowflakeConfig.__post_init__` builds `_layout` via `Layout.from_bits(..., order=self.order)`; `layout`, `total_bits`, `max_node_id`, `max_worker_id`, `ids_per_unit`, `from_layout`, `parse`, `describe` (delegation) work.
   - `parse_with` and `SnowflakeInfo.datetime` work: `timestamp_ms = epoch_ms + unit * time_unit_ms`.
   - Tests: default layout is t41/n5/w5/s12, total 63; Sonyflake-like order `("time","sequence","node")` with node 16 / seq 8 places sequence above node; zero-bit node is dropped from segments; `unpack(pack(x)) == x` for hand-picked values in 4 layouts; **Discord golden vector** with a hand-built config (time 42, node 5, worker 5, seq 12, `signed=False`, epoch 1420070400000): `175928847299117063` → timestamp_ms `1462015105796` (2016-04-30T11:18:25.796Z), node 1, worker 0, sequence 7; `pack` out of range raises `ConfigError` with `.field`.
-- **Verify:** `make sprint T="tests/test_core_arithmetic.py" F="snowflakekit/layout.py snowflakekit/config.py snowflakekit/info.py"` and `make test`.
+- **Verify:** `make sprint T="tests/core/test_core_arithmetic.py" F="snowflakekit/core/layout.py snowflakekit/core/config.py snowflakekit/core/info.py"` and `make test`.
 
 ---
 
@@ -573,26 +588,26 @@ class SnowflakeGenerator:
 
 ### S1.01 Layout validation — **Opus** (reviewed in S5.05)
 - **Goal:** `Layout._validate` rejects every invalid layout with a field-named `ConfigError`; property tests prove the format.
-- **Owned files:** `snowflakekit/layout.py`, `tests/test_layout_validation.py`.
+- **Owned files:** `snowflakekit/core/layout.py`, `tests/core/test_layout_validation.py`.
 - **Depends on:** C.3, S0.02.
 - **Acceptance:**
   - Rejects: empty segments; duplicate kinds; `time` not first; missing `time` or `sequence`; any `bits < 1` (bool rejected: `isinstance(x, bool)`); `total_bits < 8`; `signed and total_bits > 63`; `total_bits > 128`; `time_unit_ms < 1` or non-int. `from_bits` rejects negative bits and `order` that is not a permutation of the kinds with non-zero bits (zero-bit kinds may be listed or omitted).
   - Property (hypothesis, random valid layouts): `unpack(pack(x)) == x`; for fixed node/worker, `pack` is strictly increasing in `(time, sequence)` lexicographic order; `pack(...) < 2**total_bits`, and `< 2**63` when signed.
-- **Verify:** `make sprint T="tests/test_layout_validation.py" F="snowflakekit/layout.py"`.
+- **Verify:** `make sprint T="tests/core/test_layout_validation.py" F="snowflakekit/core/layout.py"`.
 
 ### S1.02 Layout describe / LayoutReport — Sonnet
 - **Goal:** `build_report` and `LayoutReport.__str__`.
-- **Owned files:** `snowflakekit/report.py`, `tests/test_report.py`.
+- **Owned files:** `snowflakekit/core/report.py`, `tests/core/test_report.py`.
 - **Depends on:** C.4, S0.02.
 - **Acceptance:** every field of C.4 computed; `ids_per_second = ids_per_unit * 1000 // time_unit_ms`; `int64_safe_until` = the datetime when the smallest ID at that time reaches 2^63 (for layouts > 63 bits), `None` if that time is past end-of-life. Same for `js_safe_until` and 2^53. Warnings (strings, also emitted as `SnowflakeLayoutWarning` only when `build_report(..., warn=True)`): wider than 63 bits, wider than 53 bits, remaining lifetime < 1 year, end-of-life already passed. Tests: default config (end_of_life 2094-04-17 UTC, ids/s 4,096,000, max_generators 1024); Discord layout `int64_safe_until` = 2084-09-06; 53-bit layout `js_safe` True; `str(report)` contains total bits and end-of-life date.
-- **Verify:** `make sprint T="tests/test_report.py" F="snowflakekit/report.py"`.
+- **Verify:** `make sprint T="tests/core/test_report.py" F="snowflakekit/core/report.py"`.
 
 ### S1.03 SnowflakeConfig validation and derived properties — Sonnet
 - **Goal:** `SnowflakeConfig._validate`, `lifetime`, `end_of_life`.
-- **Owned files:** `snowflakekit/config.py`, `tests/test_config.py`.
+- **Owned files:** `snowflakekit/core/config.py`, `tests/core/test_config.py`.
 - **Depends on:** C.5, S0.02.
 - **Acceptance:** `ConfigError(field=...)` for: `node_id`/`worker_id` < 0 or > max; `clock_backwards` not in the policy set; `max_backwards_ms < 0`; `clock` not in the kinds; `epoch_ms < 0`; `epoch_ms > now` ("epoch is in the future"); time bits already exhausted (`epoch_ms + 2**time_bits * time_unit_ms <= now`); bools passed as ints. Layout errors from S1.01 propagate unchanged. Warns `SnowflakeLayoutWarning` when remaining lifetime < 1 year. `dataclasses.replace(cfg, worker_id=3)` re-validates. Tests cover every rule plus defaults (`SnowflakeConfig()` valid, 63 bits). Port the 0.1.x rule "sequence_bits >= 1".
-- **Verify:** `make sprint T="tests/test_config.py" F="snowflakekit/config.py"`.
+- **Verify:** `make sprint T="tests/core/test_config.py" F="snowflakekit/core/config.py"`.
 
 ### S1.04 Presets and golden vectors — Sonnet (golden vectors re-checked in S5.05)
 - **Goal:** implement the 9 preset functions of C.6.
@@ -616,11 +631,11 @@ class SnowflakeGenerator:
 - **Verify:** `make sprint T="tests/test_presets.py" F="snowflakekit/presets.py"`.
 
 ### S1.05 from_env / from_mapping — Sonnet
-- **Goal:** `_sources.from_env` and `_sources.from_mapping`.
-- **Owned files:** `snowflakekit/_sources.py`, `tests/test_sources.py`.
+- **Goal:** `core/sources.py:from_env` and `core/sources.py:from_mapping`.
+- **Owned files:** `snowflakekit/core/sources.py`, `tests/core/test_sources.py`.
 - **Depends on:** C.5, C.6 (`get_preset`), S0.02.
 - **Acceptance:** env vars `{prefix}` + `PRESET, EPOCH_MS, TIME_UNIT_MS, TIME_BITS, NODE_BITS, WORKER_BITS, SEQUENCE_BITS, NODE_ID, WORKER_ID, SIGNED, ORDER` (comma list), `CLOCK_BACKWARDS, MAX_BACKWARDS_MS, CLOCK`. Preset first, then `dataclasses.replace` with the env values, then the `**overrides`. A bad int or bool raises `ConfigError(field=<VAR NAME>)`. Bools accept `1/0/true/false/yes/no/on/off` (any case). Unknown `{prefix}*` vars are ignored. `environ=None` → `os.environ`. `from_mapping` accepts a Mapping (unknown keys → `ConfigError` naming them) or any object (reads only known attribute names plus `preset`; skips attributes that are None). Preset tests monkeypatch `snowflakekit.presets.get_preset`; real presets are covered in S1.11.
-- **Verify:** `make sprint T="tests/test_sources.py" F="snowflakekit/_sources.py"`.
+- **Verify:** `make sprint T="tests/core/test_sources.py" F="snowflakekit/core/sources.py"`.
 
 ### S1.06 Encodings — Sonnet (reviewed in S5.05)
 - **Goal:** `snowflakekit.encoding` with all six codecs.
@@ -646,14 +661,14 @@ class SnowflakeGenerator:
 
 ### S1.07 Info: parse(), compose(), as_dict — Sonnet
 - **Goal:** the top-level `snowflakekit.parse` and `compose`.
-- **Owned files:** `snowflakekit/info.py`, `tests/test_info.py`.
+- **Owned files:** `snowflakekit/core/info.py`, `tests/core/test_info.py`.
 - **Depends on:** C.7, S0.02.
 - **Acceptance:** `parse(value, preset=..., config=...)`: exactly one of `preset`/`config` is required, otherwise `TypeError` ("layout cannot be detected from an integer; pass preset= or config="). A str value must be decimal digits, else `DecodeError`. Negative values or values ≥ 2**total_bits raise `DecodeError`. `compose` returns the smallest ID at `timestamp_ms` (floored to the unit). It raises `ConfigError` if the time is before the epoch or beyond `max_unit`, and when ids are out of range. Property: `parse(compose(t, n, w, s)).timestamp_ms == floor(t)` and fields round-trip. `as_dict` keys are fixed and JSON-serialisable. Preset path tested with a monkeypatched `get_preset`.
-- **Verify:** `make sprint T="tests/test_info.py" F="snowflakekit/info.py"`.
+- **Verify:** `make sprint T="tests/core/test_info.py" F="snowflakekit/core/info.py"`.
 
 ### S1.08 Sequencer state machine and clock policies — **Opus** (reviewed in S5.01)
 - **Goal:** the pure, lock-free state machine all generator paths share.
-- **Owned files:** `snowflakekit/_state.py`, `tests/test_state.py`.
+- **Owned files:** `snowflakekit/runtime/sequencer.py`, `tests/runtime/test_sequencer.py`.
 - **Depends on:** C.9, C.2.
 - **Acceptance (`step`):**
   - `elapsed = now_ms - epoch_ms`. If `elapsed < 0` and `last_unit == -1` → `EpochInFutureError`. If `elapsed < 0` after IDs were issued, treat it as backwards.
@@ -666,18 +681,18 @@ class SnowflakeGenerator:
   - `step_batch` returns up to `n` `(unit, sequence)` pairs without waiting, plus a `Wait` if it stopped early. Concatenated batches are strictly increasing.
   - `apply_floor(state, unit, cfg)`: if `unit >= state.last_unit`, set `last_unit = unit` and `sequence = max_sequence`, so the next ID is in a later unit.
 - **Tests:** a table-driven test per branch; property (hypothesis: random clock sequences incl. backwards jumps, random policies, small sequence bits): the issued `(unit, seq)` pairs are strictly increasing and unique, and no `Issue` is ever more than `max_backwards_ms` ahead of the clock.
-- **Verify:** `make sprint T="tests/test_state.py" F="snowflakekit/_state.py"`.
+- **Verify:** `make sprint T="tests/runtime/test_sequencer.py" F="snowflakekit/runtime/sequencer.py"`.
 
 ### S1.09 MonotonicClock and make_clock — Sonnet
 - **Goal:** the optional NTP-step-proof clock.
-- **Owned files:** `snowflakekit/clock.py`, `tests/test_clock.py`.
+- **Owned files:** `snowflakekit/runtime/clock.py`, `tests/runtime/test_clock.py`.
 - **Depends on:** C.8.
 - **Acceptance:** `MonotonicClock` anchors `base.now_ms()` and `base.monotonic()` at construction, then returns `anchor_ms + int((monotonic - anchor_mono) * 1000)`. It never goes backwards even if the base wall clock does (tested with FakeClock `set_ms` backwards). `make_clock("monotonic")` works and an unknown kind raises `ConfigError`. Docstring states the drift caveat (no protection across restarts).
-- **Verify:** `make sprint T="tests/test_clock.py" F="snowflakekit/clock.py"`.
+- **Verify:** `make sprint T="tests/runtime/test_clock.py" F="snowflakekit/runtime/clock.py"`.
 
 ### S1.10 MemoryRegistry and provider conformance suite — **Opus** (reviewed in S5.02)
 - **Goal:** the reference in-memory lease provider and a reusable conformance checker for every provider.
-- **Owned files:** `snowflakekit/testing.py` (keep FakeClock unchanged), `tests/test_testing.py`.
+- **Owned files:** `snowflakekit/testing/` (keep FakeClock unchanged), `tests/testing/test_testing.py`.
 - **Depends on:** C.8, C.11.
 - **Contract:**
   ```python
@@ -694,7 +709,7 @@ class SnowflakeGenerator:
                                   force_expire: Callable[[Lease], None] | Callable[[Lease], Awaitable[None]], capacity: int) -> None
   ```
 - **Acceptance:** the conformance checks are the provider contract in §C.11: distinct IDs for `capacity` acquirers; the next one raises `NoWorkerIdAvailableError`; renew extends the lease; after `force_expire` and a takeover, the old lease's renew raises `LeaseLostError` and its release does not free the new owner's slot; the takeover's `last_timestamp_ms` ≥ the value the previous holder stored; release frees the slot; release is idempotent; IDs are within range; `expires_at` ≤ monotonic-before + ttl. `MemoryProvider` passes it. Tests also show the checker fails on a deliberately broken provider (e.g. one that hands out duplicates).
-- **Verify:** `make sprint T="tests/test_testing.py" F="snowflakekit/testing.py"`.
+- **Verify:** `make sprint T="tests/testing/test_testing.py" F="snowflakekit/testing/"`.
 
 ### S1.11 Batch 1 integration — Sonnet (runs alone after S1.01–S1.10 merge)
 - **Owned files:** `snowflakekit/__init__.py`, `CHANGELOG.md` (Unreleased section only), `tests/test_integration_b1.py`; minimal fixes in any Batch 1 file, each listed in the hand-off.
@@ -706,19 +721,19 @@ class SnowflakeGenerator:
 ## F. Batch 2 — Generator and core providers (9 parallel, then S2.10)
 
 ### S2.01 Generator (sync + async, one lock, batch) — **Opus** (reviewed in S5.01)
-- **Goal:** `SnowflakeGenerator` over `_state`, with exactly one `threading.Lock`.
-- **Owned files:** `snowflakekit/generator.py`, `tests/test_generator.py`, `tests/test_generator_concurrency.py`.
-- **Depends on:** C.9 + S1.08, C.12 (`make_lease_holder`, `StaticLeaseManager`), C.13, `_fork.register` (no-op until S2.02), C.10.
+- **Goal:** `SnowflakeGenerator` over `runtime/sequencer.py`, with exactly one `threading.Lock`.
+- **Owned files:** `snowflakekit/runtime/generator.py`, `tests/runtime/test_generator.py`, `tests/runtime/test_generator_concurrency.py`.
+- **Depends on:** C.9 + S1.08, C.12 (`make_lease_holder`, `StaticLeaseManager`), C.13, `runtime/fork.py:register` (no-op until S2.02), C.10.
 - **Design rules:**
   - One `threading.Lock` guards `SequencerState`, current ids, the lease generation and the stats counters. No `asyncio.Lock`. Never hold the lock across `await`, sleep or I/O.
   - Loop: `lease = holder.peek()`; if None → outside the lock call `holder.ensure()` (sync) or `await holder.aensure()` (async; for a sync provider use `asyncio.to_thread(holder.ensure)`), then retry. Under the lock: if `holder.generation` changed, switch node/worker ids and `apply_floor` with the lease's `last_timestamp_ms` converted to units; then `step`; on `Issue`, pack with precomputed shifts, update stats, call `holder.note_issued(timestamp_ms)`. On `Wait`, release the lock, then `clock.sleep` / `await clock.asleep`, and retry.
   - `on_clock_skew(behind_ms)` is called outside the lock for every backwards `Wait` or a logical `Issue` with `backwards_ms > 0`. Exceptions from the callback propagate.
   - `next_ids(n)`: `n >= 1` (else `ValueError`); uses `step_batch`; one lock acquisition per run of the batch.
   - Sync `next_id()` with an async-only provider raises `TypeError` ("use anext_id()/astart()").
-  - Fork: calls `_fork.register(self)` in `__init__`. `_after_fork_in_child` replaces the lock and sets `_forked`. For a static holder, the next call raises `ForkedGeneratorError` ("create a new generator with a new worker ID in the child"). Otherwise it calls `holder.after_fork_in_child()` and continues.
+  - Fork: calls `fork.register(self)` (from `runtime/fork.py`) in `__init__`. `_after_fork_in_child` replaces the lock and sets `_forked`. For a static holder, the next call raises `ForkedGeneratorError` ("create a new generator with a new worker ID in the child"). Otherwise it calls `holder.after_fork_in_child()` and continues.
   - `close()` is idempotent; IDs after close raise `RuntimeError`. Context managers call start/close.
 - **Acceptance (tests):** default generator works (fixes the 0.1.1 crash); IDs strictly increasing; `FakeClock` sequence exhaustion → `sleeps` recorded and IDs continue in the next unit; overflow raises `TimeExhaustedError` matching "Time bits exhausted"; epoch in the future raises `EpochInFutureError` matching "before the configured epoch"; a failed call leaves the generator usable and the lock free (ported 0.1.x tests). Also port: 32-bit (`bits32`-like hand config) unique IDs, 48-bit and 64-bit concurrent uniqueness via `asyncio.gather`. Concurrency (`slow`): 8 threads × 50k IDs, all unique and increasing per thread; mixed 4 threads + 200 asyncio tasks; `next_ids(10_000)` unique and increasing. `stats()` counters. `parse` round-trip.
-- **Verify:** `make sprint T="tests/test_generator.py tests/test_generator_concurrency.py" F="snowflakekit/generator.py"`.
+- **Verify:** `make sprint T="tests/runtime/test_generator.py tests/runtime/test_generator_concurrency.py" F="snowflakekit/runtime/generator.py"`.
 
 #### Notes from Batch 1
 - (a) The sequencer added `SequencerState.high_water_ms` and a pure helper `skew_ms(state, now_ms, cfg)`. Call `skew_ms` under the lock before `step_batch`. If the policy is `logical`, pairs were issued and the result is > 0, call `on_clock_skew` with it. `Wait.seconds` is in seconds. `step_batch` restores state if it raises. `apply_floor` only moves state forward. If the previous lease holder's `last_timestamp_ms` is ahead of the clock: `wait` sleeps (or raises past `max_backwards_ms`), `raise` raises `ClockMovedBackwardsError`, and `logical` borrows within the limit.
@@ -727,15 +742,15 @@ class SnowflakeGenerator:
 - (d) `ConfigError.field` values from layout validation: `"<kind>_bits"`, `"segments"`, `"signed"`, `"time_unit_ms"`, `"order"`.
 
 ### S2.02 Fork registry — **Opus** (reviewed in S5.01)
-- **Goal:** `_fork.register` and the at-fork hook.
-- **Owned files:** `snowflakekit/_fork.py`, `tests/test_fork_registry.py`.
+- **Goal:** `runtime/fork.py:register` and the at-fork hook.
+- **Owned files:** `snowflakekit/runtime/fork.py`, `tests/runtime/test_fork_registry.py`.
 - **Depends on:** C.13.
 - **Acceptance:** a module-level `weakref.WeakSet` plus a lock. On import, `os.register_at_fork(after_in_child=_run_child_hooks)` runs only if `hasattr(os, "register_at_fork")`. The child hook replaces the registry lock first (it may have been held at fork time), then calls each live object's `_after_fork_in_child()`. One failing hook does not stop the others; its error is reported with `warnings.warn(RuntimeWarning)`. Objects are not kept alive by the registry. Tests (`posix`): a real `os.fork()` with a pipe shows the hook ran in the child and not in the parent; a garbage-collected object is not called; a `multiprocessing` spawn context does not run the hooks.
-- **Verify:** `make sprint T="tests/test_fork_registry.py" F="snowflakekit/_fork.py"`.
+- **Verify:** `make sprint T="tests/runtime/test_fork_registry.py" F="snowflakekit/runtime/fork.py"`.
 
 ### S2.03 LeaseManager: heartbeat and self-fencing — **Opus** (reviewed in S5.02)
 - **Goal:** the provider-agnostic lease engine.
-- **Owned files:** `snowflakekit/_lease.py` (keep `StaticLeaseManager`, `make_lease_holder` signatures), `tests/test_lease_manager.py`.
+- **Owned files:** `snowflakekit/runtime/lease.py` (keep `StaticLeaseManager`, `make_lease_holder` signatures), `tests/runtime/test_lease_manager.py`.
 - **Depends on:** C.11, C.12, S1.10 (`MemoryRegistry`, `FakeClock`).
 - **Acceptance:**
   - `peek()`: no I/O; returns the lease if `expires_at is None` or `clock.monotonic() < expires_at - ttl_s/5`, else None.
@@ -745,7 +760,7 @@ class SnowflakeGenerator:
   - `close()`/`aclose()`: stop the heartbeat, `release(lease, last_ts)`, idempotent; registered with `atexit` through a weakref.
   - `after_fork_in_child()`: drop the lease **without** releasing it (the parent still owns it), reset the locks, and forget the heartbeat thread/task.
   - Tests (FakeClock, `heartbeat=False`, calling `tick()` by hand): renew failing → `peek()` turns None before `expires_at`; `ensure()` then raises `LeaseExpiredError`; recovery after the outage; lost lease → new acquire with generation+1 and `last_timestamp_ms` carried over; async provider path via an async wrapper around `MemoryProvider`; one real-thread heartbeat smoke test (`slow`).
-- **Verify:** `make sprint T="tests/test_lease_manager.py" F="snowflakekit/_lease.py"`.
+- **Verify:** `make sprint T="tests/runtime/test_lease_manager.py" F="snowflakekit/runtime/lease.py"`.
 
 ### S2.04 Env and hostname-hash providers — Sonnet
 - **Owned files:** `snowflakekit/providers/env.py`, `snowflakekit/providers/hostname.py`, `tests/providers/test_env.py`, `tests/providers/test_hostname.py`.
@@ -802,7 +817,7 @@ in-repo fake or fake library and (2) `@pytest.mark.integration` tests against th
 from `compose.test.yml`, skipped when the URL env var is unset.
 
 ### S3.01 Generator ↔ LeaseManager ↔ fork, end to end — **Opus** (reviewed in S5.01 and S5.02)
-- **Owned files:** `snowflakekit/generator.py`, `snowflakekit/_lease.py`, `snowflakekit/_fork.py`, `tests/test_failover.py`, `tests/test_fork_e2e.py`.
+- **Owned files:** `snowflakekit/runtime/generator.py`, `snowflakekit/runtime/lease.py`, `snowflakekit/runtime/fork.py`, `tests/runtime/test_failover.py`, `tests/runtime/test_fork_e2e.py`.
 - **Depends on:** S2.01, S2.02, S2.03, S1.10.
 - **Acceptance:**
   - Failover (FakeClock + MemoryRegistry, `heartbeat=False`, manual ticks): generator A holds slot k, its renew fails, and A raises `LeaseExpiredError` **before** the registry expires the slot. Generator B takes slot k and inherits A's last timestamp. Across a scripted timeline, the set of `(unit, node, worker)` issued by A and B never overlaps and every ID is unique.
@@ -810,7 +825,7 @@ from `compose.test.yml`, skipped when the URL env var is unset.
   - `close()` releases the lease and stores the last timestamp; `with` and `async with` work; an async provider works through `anext_id()`.
   - Fork (`posix`): static generator (an int, and an `EnvProvider`) → the child raises `ForkedGeneratorError` and the parent keeps working; a generator with `SqlLeaseProvider` (SQLite file) or `SlotProvider` → the child gets a different worker ID, and the parent and child IDs (10k each) are disjoint; a fork while another thread holds the generator lock does not deadlock the child.
   - Fix any defects found in the three owned source files; list them in the hand-off.
-- **Verify:** `make sprint T="tests/test_failover.py tests/test_fork_e2e.py tests/test_generator.py tests/test_lease_manager.py" F="snowflakekit/generator.py snowflakekit/_lease.py snowflakekit/_fork.py"`.
+- **Verify:** `make sprint T="tests/runtime/test_failover.py tests/runtime/test_fork_e2e.py tests/runtime/test_generator.py tests/runtime/test_lease_manager.py" F="snowflakekit/runtime/generator.py snowflakekit/runtime/lease.py snowflakekit/runtime/fork.py"`.
 
 ### S3.02 Redis provider (sync + async) — **Opus** (reviewed in S5.04)
 - **Owned files:** `snowflakekit/providers/redis.py`, `tests/providers/test_redis.py`.
@@ -866,15 +881,15 @@ No integration sprint is needed: owned files are disjoint and none touch `__init
 - **Acceptance:** argparse; `main(argv: Sequence[str] | None = None) -> int`. Subcommands: `inspect ID... (--preset P | --time-bits.. --epoch-ms..) [--json]`; `generate -n N [--preset] [--worker-id] [--node-id] [--encoding base62|...] [--json]`; `encode VALUE --codec NAME [--width N|auto]`; `decode TEXT --codec NAME`; `layout (--preset | bits) [--json]` printing `LayoutReport`. `inspect` without a layout fails with exit 2 and the "cannot detect layout" message. Exit codes: 0 ok, 1 value error (message on stderr), 2 usage. Tests via `main([...])` and `capsys`; one subprocess test of `python -m snowflakekit`.
 - **Verify:** `make sprint T="tests/test_cli.py" F="snowflakekit/cli.py snowflakekit/__main__.py"`.
 
-### S4.02 contrib.pydantic + FastAPI example — Sonnet
-- **Owned files:** `snowflakekit/contrib/pydantic.py`, `examples/fastapi_app.py`, `tests/test_contrib_pydantic.py`.
+### S4.02 integrations.pydantic + FastAPI example — Sonnet
+- **Owned files:** `snowflakekit/integrations/pydantic.py`, `examples/fastapi_app.py`, `tests/integrations/test_pydantic.py`.
 - **Acceptance:** `SnowflakeId = Annotated[int, ...]` accepts an int or a decimal string; rejects bool, float, negatives and non-digit strings; serialises as `str` in JSON mode and as `int` in python mode; the JSON schema is `string` with `pattern ^[0-9]+$`. The example creates the generator in the FastAPI lifespan and returns IDs as strings. Tests skip without pydantic; the example is smoke-tested with `fastapi.testclient` if fastapi is installed (skip otherwise; it is not a dependency).
-- **Verify:** `make sprint T="tests/test_contrib_pydantic.py" F="snowflakekit/contrib/pydantic.py"`.
+- **Verify:** `make sprint T="tests/integrations/test_pydantic.py" F="snowflakekit/integrations/pydantic.py"`.
 
-### S4.03 contrib.sqlalchemy — Sonnet
-- **Owned files:** `snowflakekit/contrib/sqlalchemy.py`, `examples/sqlalchemy_app.py`, `tests/test_contrib_sqlalchemy.py`.
+### S4.03 integrations.sqlalchemy — Sonnet
+- **Owned files:** `snowflakekit/integrations/sqlalchemy.py`, `examples/sqlalchemy_app.py`, `tests/integrations/test_sqlalchemy.py`.
 - **Acceptance:** `snowflake_column(gen, **kw) -> Column[int]` (`BigInteger`, `primary_key=True`, `default=gen.next_id`) and `snowflake_mapped_column(gen, **kw)` for 2.0 declarative. They raise `ConfigError` if `gen.config.total_bits > 63` ("does not fit BIGINT; use Numeric(20)"). Tests use in-memory SQLite: insert rows and check the IDs are increasing and parse correctly.
-- **Verify:** `make sprint T="tests/test_contrib_sqlalchemy.py" F="snowflakekit/contrib/sqlalchemy.py"`.
+- **Verify:** `make sprint T="tests/integrations/test_sqlalchemy.py" F="snowflakekit/integrations/sqlalchemy.py"`.
 
 ### S4.04 Markdown guides, part 1: layouts, encodings, choosing an ID — Sonnet
 - **Owned files:** `docs/README.md` (index), `docs/layouts.md`, `docs/encodings.md`, `docs/choosing-an-id.md`, `tests/test_docs_examples.py`.
@@ -917,11 +932,11 @@ to the owner in the hand-off. Reviewers do not edit files.
 
 | Sprint | Scope (files) | Focus |
 |---|---|---|
-| S5.01 | `_state.py`, `generator.py`, `_fork.py`, `clock.py` | duplicate IDs under any interleaving (threads, asyncio, 3.14t), waits outside the lock, fork with a held lock, logical-clock bounds |
-| S5.02 | `_lease.py`, `testing.py`, `providers/slots.py`, `providers/composite.py` | the fencing deadline is never later than the registry's; heartbeat shutdown; `atexit`; flock across fork |
+| S5.01 | `runtime/sequencer.py`, `runtime/generator.py`, `runtime/fork.py`, `runtime/clock.py` | duplicate IDs under any interleaving (threads, asyncio, 3.14t), waits outside the lock, fork with a held lock, logical-clock bounds |
+| S5.02 | `runtime/lease.py`, `testing/`, `providers/slots.py`, `providers/composite.py` | the fencing deadline is never later than the registry's; heartbeat shutdown; `atexit`; flock across fork |
 | S5.03 | `providers/sql.py`, `postgres.py`, `mysql.py` | claim atomicity under concurrency, isolation levels, DB-clock vs local deadline, injection |
 | S5.04 | `providers/redis.py`, `zookeeper.py`, `etcd.py` | Lua atomicity, cluster hash tags, ZK session states, etcd lease revoke and expiry |
-| S5.05 | `layout.py`, `config.py`, `presets.py`, `encoding.py`, `info.py`, `tests/golden_vectors.json` | the format stability promise: golden vectors match the real systems (check Twitter/Sonyflake vectors against public sources), validation never admits an overflowing layout, codec sortability |
+| S5.05 | `core/layout.py`, `core/config.py`, `presets.py`, `encoding.py`, `core/info.py`, `tests/golden_vectors.json` | the format stability promise: golden vectors match the real systems (check Twitter/Sonyflake vectors against public sources), validation never admits an overflowing layout, codec sortability |
 
 ### Fix sprints (≤ 5 parallel; only for reviews with findings)
 S5.11–S5.15 each own exactly the files of review S5.0x plus the matching test files. Model: Opus.
@@ -955,7 +970,7 @@ Each finding gets a failing test first, then the fix. The owner may waive findin
 |---|---|
 | **Opus** | S0.01, S0.02, S1.01, S1.08, S1.10, S2.01, S2.02, S2.03, S2.07, S2.08, S3.01, S3.02, S3.03, S3.04, S3.05, S3.06, S5.01–S5.05, S5.11–S5.15 |
 | Sonnet | S1.02–S1.07, S1.09, S1.11, S2.04, S2.05, S2.06, S2.09, S2.10, S3.07, S3.08, S4.01–S4.09, S5.20, S6.01, S6.02 |
-| Haiku | none (the smallest items, e.g. `stats.py`, are folded into Batch 0) |
+| Haiku | none (the smallest items, e.g. `runtime/stats.py`, are folded into Batch 0) |
 
 Opus sprints that get an independent review (Batch 5): S1.01, S1.08, S1.10, S2.01, S2.02,
 S2.03, S2.07, S2.08, S3.01, S3.02, S3.03, S3.04, S3.05, S3.06. S0.01/S0.02 are reviewed by the

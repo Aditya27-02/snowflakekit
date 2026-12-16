@@ -8,10 +8,10 @@ static, which makes the generator raise ``ForkedGeneratorError`` in the child.
 from __future__ import annotations
 
 from snowflakekit import SnowflakeConfig
-from snowflakekit._lease import StaticLeaseManager, make_lease_holder
 from snowflakekit.providers.base import Lease, as_provider
 from snowflakekit.providers.env import EnvProvider
 from snowflakekit.providers.hostname import HostnameHashProvider
+from snowflakekit.runtime.lease import StaticLeaseManager, make_lease_holder
 from snowflakekit.testing import FakeClock
 
 # The real classes land in S2.04; these subclasses stand in for them and also

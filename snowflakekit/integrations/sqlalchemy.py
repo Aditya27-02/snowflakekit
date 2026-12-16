@@ -8,7 +8,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Column
     from sqlalchemy.orm import MappedColumn
 
-    from ..generator import SnowflakeGenerator
+    from ..runtime.generator import SnowflakeGenerator
 
 __all__ = ["snowflake_column", "snowflake_mapped_column"]
 

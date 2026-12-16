@@ -1,4 +1,4 @@
-"""Tests for snowflakekit._sources."""
+"""Tests for snowflakekit.core.sources."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from snowflakekit import presets
-from snowflakekit._sources import from_env, from_mapping
-from snowflakekit.config import DEFAULT_EPOCH_MS, SnowflakeConfig
+from snowflakekit.core.config import DEFAULT_EPOCH_MS, SnowflakeConfig
+from snowflakekit.core.sources import from_env, from_mapping
 from snowflakekit.errors import ConfigError
 
 P = "SNOWFLAKEKIT_"

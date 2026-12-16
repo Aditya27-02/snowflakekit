@@ -11,8 +11,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from ..clock import Clock
-    from ..config import SnowflakeConfig
+    from ..core.config import SnowflakeConfig
+    from ..runtime.clock import Clock
     from .base import Lease, SlotTarget
 
 __all__ = ["SQLITE", "DBAPIConnection", "SqlDialect", "SqlLeaseProvider"]
