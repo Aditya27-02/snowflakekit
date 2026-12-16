@@ -4,8 +4,8 @@ version = "1.0.0.dev0"
 description = "Snowflake ID generator for Python: sync and async, configurable layouts, worker-ID leases."
 readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "MIT"}
-license-files = ["LICENSE"]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 authors = [
     {name = "Shudipto Trafder", email = "shudipto.trafder@hire10x.ai"}
 ]
@@ -18,7 +18,6 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Intended Audience :: Developers",
     "Topic :: Software Development :: Libraries",
@@ -59,11 +58,11 @@ Issues = "https://github.com/Iamsdt/snowflakekit/issues"
 Changelog = "https://github.com/Iamsdt/snowflakekit/blob/main/CHANGELOG.md"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.sdist]
-include = ["snowflakekit", "tests", "README.md", "LICENSE", "CHANGELOG.md"]
+include = ["snowflakekit", "tests", "README.md", "LICENSE", "NOTICE", "CHANGELOG.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -6,6 +6,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- License changed from MIT to Apache-2.0 starting with 1.0.0; 0.1.x releases remain MIT.
+
 ### Added
 - `LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md` and this changelog.
 - `Makefile` for development and releases.
