@@ -1,0 +1,442 @@
+"""The flat, user-facing configuration of a generator."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Final, Literal
+
+from .layout import Layout, SegmentKind
+
+if TYPE_CHECKING:
+    from .info import SnowflakeInfo
+    from .report import LayoutReport
+
+__all__ = ["DEFAULT_EPOCH_MS", "ClockKind", "ClockPolicy", "SnowflakeConfig"]
+
+DEFAULT_EPOCH_MS: Final[int] = 1723323246031  # never change this value
+
+# Preset default epochs. They live here (not in presets.py) so the
+# SnowflakeConfig.<preset> classmethods can use them as defaults without a
+# circular import; presets.py re-exports them.
+TWITTER_EPOCH_MS: Final[int] = 1288834974657
+DISCORD_EPOCH_MS: Final[int] = 1420070400000
+SONYFLAKE_EPOCH_MS: Final[int] = 1735689600000  # 2025-01-01 UTC
+MASTODON_EPOCH_MS: Final[int] = 0
+
+ClockPolicy = Literal["wait", "raise", "logical"]
+ClockKind = Literal["system", "monotonic"]
+
+
+@dataclass(frozen=True, slots=True)
+class SnowflakeConfig:
+    """Layout, identity and clock behaviour of a generator.
+
+    The default is the Twitter bit layout (41 time / 5 node / 5 worker /
+    12 sequence bits, 1 ms units, signed 63-bit) with ``DEFAULT_EPOCH_MS``.
+
+    Attributes:
+        epoch_ms: Unix epoch of the time field, in ms.
+        time_unit_ms: Length of one time unit in ms.
+        time_bits: Width of the time segment.
+        node_bits: Width of the node segment (0 drops it).
+        worker_bits: Width of the worker segment (0 drops it).
+        sequence_bits: Width of the sequence segment.
+        node_id: This generator's node ID.
+        worker_id: This generator's worker ID.
+        signed: Whether IDs must fit a signed 64-bit integer.
+        order: Segment order, most significant first.
+        clock_backwards: What to do when the clock moves backwards.
+        max_backwards_ms: Largest backwards step (or logical lead) tolerated.
+        clock: Which clock to use.
+    """
+
+    epoch_ms: int = DEFAULT_EPOCH_MS
+    time_unit_ms: int = 1
+    time_bits: int = 41
+    node_bits: int = 5
+    worker_bits: int = 5
+    sequence_bits: int = 12
+    node_id: int = 0
+    worker_id: int = 0
+    signed: bool = True
+    order: tuple[SegmentKind, ...] = ("time", "node", "worker", "sequence")
+    clock_backwards: ClockPolicy = "wait"
+    max_backwards_ms: int = 10
+    clock: ClockKind = "system"
+    _layout: Layout = field(init=False, repr=False, compare=False, hash=False)
+
+    def __post_init__(self) -> None:
+        """Build the layout, then validate."""
+        layout = Layout.from_bits(
+            time_bits=self.time_bits,
+            node_bits=self.node_bits,
+            worker_bits=self.worker_bits,
+            sequence_bits=self.sequence_bits,
+            order=self.order,
+            time_unit_ms=self.time_unit_ms,
+            signed=self.signed,
+        )
+        object.__setattr__(self, "_layout", layout)
+        self._validate()
+
+    def _validate(self) -> None:
+        """Reject invalid configurations (S1.03; no-op until then)."""
+
+    @property
+    def layout(self) -> Layout:
+        """The :class:`Layout` built from the flat fields."""
+        return self._layout
+
+    @property
+    def total_bits(self) -> int:
+        """Width of the ID in bits."""
+        return self._layout.total_bits
+
+    @property
+    def max_node_id(self) -> int:
+        """Largest node ID (0 if the layout has no node segment)."""
+        return self._layout.max_value("node")
+
+    @property
+    def max_worker_id(self) -> int:
+        """Largest worker ID (0 if the layout has no worker segment)."""
+        return self._layout.max_value("worker")
+
+    @property
+    def ids_per_unit(self) -> int:
+        """IDs one generator can issue per time unit."""
+        return self._layout.max_value("sequence") + 1
+
+    @property
+    def lifetime(self) -> timedelta:
+        """How long the time bits last from the epoch."""
+        raise NotImplementedError("S1.03")
+
+    @property
+    def end_of_life(self) -> datetime:
+        """When the time bits run out (UTC)."""
+        raise NotImplementedError("S1.03")
+
+    def describe(self, *, now_ms: int | None = None) -> LayoutReport:
+        """Return a :class:`LayoutReport` for this config.
+
+        Args:
+            now_ms: Current time in Unix ms; defaults to the system clock.
+        """
+        return self.layout.describe(self.epoch_ms, now_ms=now_ms)
+
+    def parse(self, snowflake_id: int) -> SnowflakeInfo:
+        """Split an ID issued under this config into its fields."""
+        from .info import parse_with
+
+        return parse_with(self, snowflake_id)
+
+    def compose(
+        self,
+        *,
+        timestamp_ms: int,
+        node_id: int = 0,
+        worker_id: int = 0,
+        sequence: int = 0,
+    ) -> int:
+        """Build the ID for the given fields (see :func:`snowflakekit.info.compose`).
+
+        Args:
+            timestamp_ms: Unix time in ms, floored to the time unit.
+            node_id: Node ID.
+            worker_id: Worker ID.
+            sequence: Sequence number.
+        """
+        from .info import compose
+
+        return compose(
+            self,
+            timestamp_ms=timestamp_ms,
+            node_id=node_id,
+            worker_id=worker_id,
+            sequence=sequence,
+        )
+
+    @classmethod
+    def from_layout(
+        cls,
+        layout: Layout,
+        *,
+        epoch_ms: int = DEFAULT_EPOCH_MS,
+        node_id: int = 0,
+        worker_id: int = 0,
+        clock_backwards: ClockPolicy = "wait",
+        max_backwards_ms: int = 10,
+        clock: ClockKind = "system",
+    ) -> SnowflakeConfig:
+        """Build a config from a :class:`Layout`.
+
+        Args:
+            layout: The bit layout.
+            epoch_ms: Unix epoch of the time field, in ms.
+            node_id: This generator's node ID.
+            worker_id: This generator's worker ID.
+            clock_backwards: Clock-backwards policy.
+            max_backwards_ms: Largest backwards step tolerated.
+            clock: Which clock to use.
+
+        Returns:
+            A config whose ``layout`` equals ``layout``.
+        """
+        return cls(
+            epoch_ms=epoch_ms,
+            time_unit_ms=layout.time_unit_ms,
+            time_bits=layout.bits("time"),
+            node_bits=layout.bits("node"),
+            worker_bits=layout.bits("worker"),
+            sequence_bits=layout.bits("sequence"),
+            node_id=node_id,
+            worker_id=worker_id,
+            signed=layout.signed,
+            order=tuple(segment.kind for segment in layout.segments),
+            clock_backwards=clock_backwards,
+            max_backwards_ms=max_backwards_ms,
+            clock=clock,
+        )
+
+    # -- presets (see snowflakekit.presets) ---------------------------------
+
+    @classmethod
+    def twitter(
+        cls,
+        *,
+        epoch_ms: int = TWITTER_EPOCH_MS,
+        node_id: int = 0,
+        worker_id: int = 0,
+        clock_backwards: ClockPolicy = "wait",
+        max_backwards_ms: int = 10,
+        clock: ClockKind = "system",
+    ) -> SnowflakeConfig:
+        """Twitter layout; see :func:`snowflakekit.presets.twitter`."""
+        from . import presets
+
+        return presets.twitter(
+            epoch_ms=epoch_ms,
+            node_id=node_id,
+            worker_id=worker_id,
+            clock_backwards=clock_backwards,
+            max_backwards_ms=max_backwards_ms,
+            clock=clock,
+        )
+
+    @classmethod
+    def sonyflake(
+        cls,
+        *,
+        epoch_ms: int = SONYFLAKE_EPOCH_MS,
+        node_id: int = 0,
+        worker_id: int = 0,
+        clock_backwards: ClockPolicy = "wait",
+        max_backwards_ms: int = 10,
+        clock: ClockKind = "system",
+    ) -> SnowflakeConfig:
+        """Sonyflake layout; see :func:`snowflakekit.presets.sonyflake`."""
+        from . import presets
+
+        return presets.sonyflake(
+            epoch_ms=epoch_ms,
+            node_id=node_id,
+            worker_id=worker_id,
+            clock_backwards=clock_backwards,
+            max_backwards_ms=max_backwards_ms,
+            clock=clock,
+        )
+
+    @classmethod
+    def discord(
+        cls,
+        *,
+        epoch_ms: int = DISCORD_EPOCH_MS,
+        node_id: int = 0,
+        worker_id: int = 0,
+        clock_backwards: ClockPolicy = "wait",
+        max_backwards_ms: int = 10,
+        clock: ClockKind = "system",
+    ) -> SnowflakeConfig:
+        """Discord layout; see :func:`snowflakekit.presets.discord`."""
+        from . import presets
+
+        return presets.discord(
+            epoch_ms=epoch_ms,
+            node_id=node_id,
+            worker_id=worker_id,
+            clock_backwards=clock_backwards,
+            max_backwards_ms=max_backwards_ms,
+            clock=clock,
+        )
+
+    @classmethod
+    def instagram(
+        cls,
+        *,
+        epoch_ms: int,
+        node_id: int = 0,
+        worker_id: int = 0,
+        clock_backwards: ClockPolicy = "wait",
+        max_backwards_ms: int = 10,
+        clock: ClockKind = "system",
+    ) -> SnowflakeConfig:
+        """Instagram layout; see :func:`snowflakekit.presets.instagram`."""
+        from . import presets
+
+        return presets.instagram(
+            epoch_ms=epoch_ms,
+            node_id=node_id,
+            worker_id=worker_id,
+            clock_backwards=clock_backwards,
+            max_backwards_ms=max_backwards_ms,
+            clock=clock,
+        )
+
+    @classmethod
+    def mastodon(
+        cls,
+        *,
+        epoch_ms: int = MASTODON_EPOCH_MS,
+        node_id: int = 0,
+        worker_id: int = 0,
+        clock_backwards: ClockPolicy = "wait",
+        max_backwards_ms: int = 10,
+        clock: ClockKind = "system",
+    ) -> SnowflakeConfig:
+        """Mastodon layout; see :func:`snowflakekit.presets.mastodon`."""
+        from . import presets
+
+        return presets.mastodon(
+            epoch_ms=epoch_ms,
+            node_id=node_id,
+            worker_id=worker_id,
+            clock_backwards=clock_backwards,
+            max_backwards_ms=max_backwards_ms,
+            clock=clock,
+        )
+
+    @classmethod
+    def js_safe(
+        cls,
+        *,
+        epoch_ms: int = DEFAULT_EPOCH_MS,
+        node_id: int = 0,
+        worker_id: int = 0,
+        clock_backwards: ClockPolicy = "wait",
+        max_backwards_ms: int = 10,
+        clock: ClockKind = "system",
+    ) -> SnowflakeConfig:
+        """53-bit JavaScript-safe layout; see :func:`snowflakekit.presets.js_safe`."""
+        from . import presets
+
+        return presets.js_safe(
+            epoch_ms=epoch_ms,
+            node_id=node_id,
+            worker_id=worker_id,
+            clock_backwards=clock_backwards,
+            max_backwards_ms=max_backwards_ms,
+            clock=clock,
+        )
+
+    @classmethod
+    def bits32(
+        cls,
+        *,
+        epoch_ms: int,
+        node_id: int = 0,
+        worker_id: int = 0,
+        clock_backwards: ClockPolicy = "wait",
+        max_backwards_ms: int = 10,
+        clock: ClockKind = "system",
+    ) -> SnowflakeConfig:
+        """32-bit demo layout; see :func:`snowflakekit.presets.bits32`."""
+        from . import presets
+
+        return presets.bits32(
+            epoch_ms=epoch_ms,
+            node_id=node_id,
+            worker_id=worker_id,
+            clock_backwards=clock_backwards,
+            max_backwards_ms=max_backwards_ms,
+            clock=clock,
+        )
+
+    @classmethod
+    def bits48(
+        cls,
+        *,
+        epoch_ms: int = DEFAULT_EPOCH_MS,
+        node_id: int = 0,
+        worker_id: int = 0,
+        clock_backwards: ClockPolicy = "wait",
+        max_backwards_ms: int = 10,
+        clock: ClockKind = "system",
+    ) -> SnowflakeConfig:
+        """48-bit layout; see :func:`snowflakekit.presets.bits48`."""
+        from . import presets
+
+        return presets.bits48(
+            epoch_ms=epoch_ms,
+            node_id=node_id,
+            worker_id=worker_id,
+            clock_backwards=clock_backwards,
+            max_backwards_ms=max_backwards_ms,
+            clock=clock,
+        )
+
+    @classmethod
+    def bits96(
+        cls,
+        *,
+        epoch_ms: int = DEFAULT_EPOCH_MS,
+        node_id: int = 0,
+        worker_id: int = 0,
+        clock_backwards: ClockPolicy = "wait",
+        max_backwards_ms: int = 10,
+        clock: ClockKind = "system",
+    ) -> SnowflakeConfig:
+        """96-bit layout; see :func:`snowflakekit.presets.bits96`."""
+        from . import presets
+
+        return presets.bits96(
+            epoch_ms=epoch_ms,
+            node_id=node_id,
+            worker_id=worker_id,
+            clock_backwards=clock_backwards,
+            max_backwards_ms=max_backwards_ms,
+            clock=clock,
+        )
+
+    # -- other sources -------------------------------------------------------
+
+    @classmethod
+    def from_env(
+        cls,
+        prefix: str = "SNOWFLAKEKIT_",
+        environ: Mapping[str, str] | None = None,
+        **overrides: int | str | bool,
+    ) -> SnowflakeConfig:
+        """Build a config from ``{prefix}*`` environment variables.
+
+        Args:
+            prefix: Variable name prefix.
+            environ: Variables to read; defaults to ``os.environ``.
+            **overrides: Field values that win over the environment.
+        """
+        from ._sources import from_env
+
+        return from_env(prefix, environ, **overrides)
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, object] | object) -> SnowflakeConfig:
+        """Build a config from a mapping or an object with matching attributes.
+
+        Args:
+            data: A mapping of field names (plus ``preset``), or any object.
+        """
+        from ._sources import from_mapping
+
+        return from_mapping(data)

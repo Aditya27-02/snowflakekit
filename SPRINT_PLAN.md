@@ -23,7 +23,7 @@ Decisions I made in this plan (flag any you disagree with):
 1. `SnowflakeConfig`'s segment-order field is named **`order`**, not `layout`, because `.layout` is the property that returns the `Layout` object.
 2. Layouts wider than 63 bits must set `signed=False`. That affects the `discord()`, `instagram()` and `mastodon()` presets (64 bits each). `LayoutReport.int64_safe_until` shows when their IDs pass 2^63−1 (Discord: 2084-09-06).
 3. `instagram()` and `bits32()` have no default epoch, so the caller must pass `epoch_ms`. `bits32` has a ~24-day lifespan and is for demos only.
-4. Static IDs (ints, tuples, `() -> int` callables) are **not** re-acquired after `fork()`. The child raises `ForkedGeneratorError`. Only real providers (acquire/renew/release) re-acquire. A callable that reads an env var would return the parent's ID again.
+4. Static IDs (ints, tuples, `() -> int` callables, `EnvProvider`, `HostnameHashProvider`) are **not** re-acquired after `fork()`. The child raises `ForkedGeneratorError`. Only lease providers (slots, SQL, registries) re-acquire. Re-reading an env var or the hostname in the child would return the parent's ID again, so `as_provider` classifies those two providers as static.
 5. Under the `logical` policy, sequence exhaustion borrows up to `max_backwards_ms` of future time and then **waits**. It raises only when the clock goes backwards beyond the bound.
 6. New in 1.0: a `[mysql]` extra (same SQL lease engine as Postgres) and a `[zookeeper]` extra (`kazoo`). Consul moves to "after 1.0" and gets a docs recipe for a custom provider.
 7. The generic SQL lease engine (stdlib DB-API, with a SQLite dialect) goes in Batch 2. It needs only the provider protocol, and SQLite gives the lease logic real tests with no infrastructure.
@@ -438,7 +438,8 @@ class CallableProvider:                              # wraps () -> int | tuple[i
     def __init__(self, fn: Callable[[], int | tuple[int, int]]) -> None
 WorkerIds = int | tuple[int, int] | Callable[[], int | tuple[int, int]] | WorkerIdProvider | AsyncWorkerIdProvider | None
 def as_provider(worker_ids: WorkerIds, config: SnowflakeConfig) -> tuple[WorkerIdProvider | AsyncWorkerIdProvider, bool]
-    # returns (provider, is_static). None -> StaticProvider(config.node_id, config.worker_id); int/tuple/callable -> static
+    # returns (provider, is_static). None -> StaticProvider(config.node_id, config.worker_id);
+    # int/tuple/callable/StaticProvider/CallableProvider/EnvProvider/HostnameHashProvider (incl. subclasses) -> static
 def slot_capacity(config: SnowflakeConfig, target: SlotTarget) -> int
     # worker: max_worker_id+1; node: max_node_id+1; combined: (max_node_id+1)*(max_worker_id+1)
 def split_slot(slot: int, config: SnowflakeConfig, target: SlotTarget) -> tuple[int, int]
@@ -525,9 +526,15 @@ class SnowflakeGenerator:
 - Makefile: `install` (`uv sync --all-extras`), `test`, `lint` (ruff check, ruff format --check, mypy),
   `sprint T= F=`, `test-integration` (`uv run pytest -m integration`), `services-up`/`services-down`
   (docker compose -f compose.test.yml), keep `build`/`check`/`clean`.
-- `compose.test.yml`: redis:7, postgres:17, mysql:8.4, zookeeper:3.9, etcd v3.5 on fixed ports.
-  Integration URLs come from env: `SNOWFLAKEKIT_TEST_REDIS_URL`, `..._POSTGRES_URL`, `..._MYSQL_URL`,
-  `..._ZK_HOSTS`, `..._ETCD_URL`. An integration test skips (not fails) if its URL is unset.
+- `compose.test.yml`: redis:7, postgres:17, mysql:8.4, zookeeper:3.9, etcd v3.5 on fixed,
+  non-standard host ports so they do not clash with local services: redis 16379, postgres 15432,
+  mysql 13306, zookeeper 12181, etcd 12379. Integration URLs come from env (values for the
+  compose services):
+  `SNOWFLAKEKIT_TEST_REDIS_URL=redis://localhost:16379/0`,
+  `SNOWFLAKEKIT_TEST_POSTGRES_URL=postgresql://snowflakekit:snowflakekit@localhost:15432/snowflakekit`,
+  `SNOWFLAKEKIT_TEST_MYSQL_URL=mysql://snowflakekit:snowflakekit@localhost:13306/snowflakekit`,
+  `SNOWFLAKEKIT_TEST_ZK_HOSTS=localhost:12181`, `SNOWFLAKEKIT_TEST_ETCD_URL=http://localhost:12379`.
+  An integration test skips (not fails) if its URL is unset.
 - `tests/conftest.py`: fixtures `fake_clock` (FakeClock), `default_config` (SnowflakeConfig()),
   `config_factory` (kwargs → SnowflakeConfig), `posix_only` skip helper, hypothesis profile loading
   from `HYPOTHESIS_PROFILE`.
@@ -737,7 +744,7 @@ class SnowflakeGenerator:
 ### S2.04 Env and hostname-hash providers — Sonnet
 - **Owned files:** `snowflakekit/providers/env.py`, `snowflakekit/providers/hostname.py`, `tests/providers/test_env.py`, `tests/providers/test_hostname.py`.
 - **Depends on:** C.11.
-- **Acceptance:** `EnvProvider(worker_var="SNOWFLAKEKIT_WORKER_ID", node_var: str | None = "SNOWFLAKEKIT_NODE_ID", *, environ: Mapping[str, str] | None = None)`. It returns a non-expiring lease; a missing worker var → `ProviderError`; a missing node var → `config.node_id`; non-int or out-of-range values → `ConfigError` naming the variable. `HostnameHashProvider(*, target="combined", hostname: str | None = None)`: `blake2b(hostname)` mod `slot_capacity`, then `split_slot`. It emits `InsecureWorkerIdWarning` on acquire, and the docstring has the collision math (10 bits, 40 pods ≈ 53%). Both are non-expiring; renew/release are no-ops.
+- **Acceptance:** `EnvProvider(worker_var="SNOWFLAKEKIT_WORKER_ID", node_var: str | None = "SNOWFLAKEKIT_NODE_ID", *, environ: Mapping[str, str] | None = None)`. It returns a non-expiring lease; a missing worker var → `ProviderError`; a missing node var → `config.node_id`; non-int or out-of-range values → `ConfigError` naming the variable. `HostnameHashProvider(*, target="combined", hostname: str | None = None)`: `blake2b(hostname)` mod `slot_capacity`, then `split_slot`. It emits `InsecureWorkerIdWarning` on acquire, and the docstring has the collision math (10 bits, 40 pods ≈ 53%). Both are non-expiring; renew/release are no-ops. `as_provider` already classifies both as static (owner decision 4, done in S0.02), so a forked child raises `ForkedGeneratorError` instead of re-reading the parent's ID; keep the class names, since `providers/base.py` matches on them.
 - **Verify:** `make sprint T="tests/providers/test_env.py tests/providers/test_hostname.py" F="snowflakekit/providers/env.py snowflakekit/providers/hostname.py"`.
 
 ### S2.05 Kubernetes StatefulSet ordinal provider — Sonnet
@@ -795,7 +802,7 @@ from `compose.test.yml`, skipped when the URL env var is unset.
   - Failover (FakeClock + MemoryRegistry, `heartbeat=False`, manual ticks): generator A holds slot k, its renew fails, and A raises `LeaseExpiredError` **before** the registry expires the slot. Generator B takes slot k and inherits A's last timestamp. Across a scripted timeline, the set of `(unit, node, worker)` issued by A and B never overlaps and every ID is unique.
   - The worker ID switch happens atomically under the generator lock (a test with 4 threads around a forced re-acquire).
   - `close()` releases the lease and stores the last timestamp; `with` and `async with` work; an async provider works through `anext_id()`.
-  - Fork (`posix`): static generator → the child raises `ForkedGeneratorError` and the parent keeps working; a generator with `SqlLeaseProvider` (SQLite file) or `SlotProvider` → the child gets a different worker ID, and the parent and child IDs (10k each) are disjoint; a fork while another thread holds the generator lock does not deadlock the child.
+  - Fork (`posix`): static generator (an int, and an `EnvProvider`) → the child raises `ForkedGeneratorError` and the parent keeps working; a generator with `SqlLeaseProvider` (SQLite file) or `SlotProvider` → the child gets a different worker ID, and the parent and child IDs (10k each) are disjoint; a fork while another thread holds the generator lock does not deadlock the child.
   - Fix any defects found in the three owned source files; list them in the hand-off.
 - **Verify:** `make sprint T="tests/test_failover.py tests/test_fork_e2e.py tests/test_generator.py tests/test_lease_manager.py" F="snowflakekit/generator.py snowflakekit/_lease.py snowflakekit/_fork.py"`.
 
@@ -803,7 +810,7 @@ from `compose.test.yml`, skipped when the URL env var is unset.
 - **Owned files:** `snowflakekit/providers/redis.py`, `tests/providers/test_redis.py`.
 - **Depends on:** C.11, S1.10. Extra `[redis]` (`redis>=5`).
 - **Acceptance:** `RedisProvider(client: redis.Redis, *, namespace="default", ttl_s=30.0, target="combined", clock=None)` and `AsyncRedisProvider(client: redis.asyncio.Redis, ...)` share the Lua scripts. Keys use one hash tag so the scripts also work on Redis Cluster: `{snowflakekit:<ns>}:w:<slot>` (value = owner token, PX ttl) and `{snowflakekit:<ns>}:last_ts` (hash). Acquire = one Lua script that tries `SET NX PX` from a random start slot and returns `[slot, last_ts]`, or nil when full. Renew = Lua compare-owner `PEXPIRE` + `HSET` max, returning 0 when not the owner → `LeaseLostError`. Release = Lua compare-owner `DEL` + `HSET` max. Connection errors → `ProviderError`. Default tests: `fakeredis` (Lua support) through the conformance suites, sync and async, with `force_expire` deleting the key. Integration: the same suites against `SNOWFLAKEKIT_TEST_REDIS_URL`, plus a real-TTL expiry test (`slow`, ttl 1 s).
-- **Verify:** `make sprint T="tests/providers/test_redis.py" F="snowflakekit/providers/redis.py"`; integration: `make services-up && SNOWFLAKEKIT_TEST_REDIS_URL=redis://localhost:6379/0 uv run pytest -m integration tests/providers/test_redis.py`.
+- **Verify:** `make sprint T="tests/providers/test_redis.py" F="snowflakekit/providers/redis.py"`; integration: `make services-up && SNOWFLAKEKIT_TEST_REDIS_URL=redis://localhost:16379/0 uv run pytest -m integration tests/providers/test_redis.py`.
 
 ### S3.03 Postgres dialect — **Opus** (reviewed in S5.03)
 - **Owned files:** `snowflakekit/providers/postgres.py`, `tests/providers/test_postgres.py`, `tests/fakes/recording_dbapi.py`.

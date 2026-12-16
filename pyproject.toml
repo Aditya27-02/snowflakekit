@@ -1,28 +1,55 @@
 [project]
 name = "snowflakekit"
-version = "0.1.1"
-description = "A fast, async Snowflake ID generator for Python."
+version = "1.0.0.dev0"
+description = "Snowflake ID generator for Python: sync and async, configurable layouts, worker-ID leases."
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.11"
 license = {text = "MIT"}
 license-files = ["LICENSE"]
 authors = [
     {name = "Shudipto Trafder", email = "shudipto.trafder@hire10x.ai"}
 ]
-keywords = ["snowflake", "id", "generator", "unique", "async", "base62"]
+keywords = ["snowflake", "id", "generator", "unique", "async", "distributed", "worker-id"]
 classifiers = [
+    "Development Status :: 4 - Beta",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Intended Audience :: Developers",
     "Topic :: Software Development :: Libraries",
+    "Framework :: AsyncIO",
+    "Typing :: Typed",
 ]
 dependencies = []
 
+[project.optional-dependencies]
+settings = ["pydantic>=2.7", "pydantic-settings>=2.4"]
+pydantic = ["pydantic>=2.7"]
+redis = ["redis>=5"]
+postgres = ["psycopg>=3.1"]
+mysql = ["PyMySQL>=1.1"]
+zookeeper = ["kazoo>=2.11"]
+etcd = ["etcd3gw>=2"]
+sqlalchemy = ["sqlalchemy>=2.0"]
+all = ["snowflakekit[settings,pydantic,redis,postgres,mysql,zookeeper,etcd,sqlalchemy]"]
+
+[project.scripts]
+snowflakekit = "snowflakekit.cli:main"
+
 [dependency-groups]
 dev = [
-    "pytest>=7",
-    "pytest-asyncio>=0.21",
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=5",
+    "hypothesis>=6.100",
+    "mypy>=1.13",
+    "ruff>=0.8",
+    "fakeredis[lua]>=2.26",
 ]
 
 [project.urls]
@@ -40,3 +67,37 @@ include = ["snowflakekit", "tests", "README.md", "LICENSE", "CHANGELOG.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-m 'not integration'"
+markers = [
+    "integration: needs real infrastructure (compose.test.yml); deselected by default",
+    "posix: needs a POSIX OS; skipped on Windows",
+    "slow: real-time test (< 2 s each)",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+# Markdown code blocks are checked by tests/test_docs_examples.py, not ruff.
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "D", "SIM", "RUF"]
+# D105/D107: magic methods and __init__ are documented on the class.
+ignore = ["D105", "D107"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["snowflakekit"]
+
+[[tool.mypy.overrides]]
+module = ["kazoo.*", "etcd3gw.*", "pymysql.*"]
+ignore_missing_imports = true

@@ -1,0 +1,72 @@
+# Services for `make test-integration`. Start with `make services-up`.
+# Host ports are non-standard so they do not clash with local services.
+# Matching env vars:
+#   SNOWFLAKEKIT_TEST_REDIS_URL=redis://localhost:16379/0
+#   SNOWFLAKEKIT_TEST_POSTGRES_URL=postgresql://snowflakekit:snowflakekit@localhost:15432/snowflakekit
+#   SNOWFLAKEKIT_TEST_MYSQL_URL=mysql://snowflakekit:snowflakekit@localhost:13306/snowflakekit
+#   SNOWFLAKEKIT_TEST_ZK_HOSTS=localhost:12181
+#   SNOWFLAKEKIT_TEST_ETCD_URL=http://localhost:12379
+name: snowflakekit-test
+
+services:
+  redis:
+    image: redis:7
+    ports: ["16379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: snowflakekit
+      POSTGRES_PASSWORD: snowflakekit
+      POSTGRES_DB: snowflakekit
+    ports: ["15432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U snowflakekit -d snowflakekit"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: snowflakekit
+      MYSQL_USER: snowflakekit
+      MYSQL_PASSWORD: snowflakekit
+      MYSQL_DATABASE: snowflakekit
+    ports: ["13306:3306"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-psnowflakekit"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  zookeeper:
+    image: zookeeper:3.9
+    environment:
+      ZOO_4LW_COMMANDS_WHITELIST: ruok
+    ports: ["12181:2181"]
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc -w 2 localhost 2181 | grep imok"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.17
+    command:
+      - etcd
+      - --name=etcd0
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://localhost:2379
+    ports: ["12379:2379"]
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

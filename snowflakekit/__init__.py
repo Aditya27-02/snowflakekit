@@ -1,6 +1,98 @@
-from .generator import SnowflakeConfig, SnowflakeGenerator
+"""snowflakekit: Snowflake ID generation for Python."""
+
+from __future__ import annotations
+
+import importlib
+from importlib.metadata import PackageNotFoundError, version
+from typing import TYPE_CHECKING
+
+from . import encoding, presets
+from .clock import Clock, MonotonicClock, SystemClock
+from .config import DEFAULT_EPOCH_MS, SnowflakeConfig
+from .errors import (
+    ClockError,
+    ClockMovedBackwardsError,
+    ConfigError,
+    DecodeError,
+    EpochInFutureError,
+    ForkedGeneratorError,
+    InsecureWorkerIdWarning,
+    LeaseError,
+    LeaseExpiredError,
+    LeaseLostError,
+    MissingExtraError,
+    NoWorkerIdAvailableError,
+    ProviderError,
+    SnowflakeError,
+    SnowflakeLayoutWarning,
+    TimeExhaustedError,
+)
+from .generator import SnowflakeGenerator
+from .info import SnowflakeInfo, parse
+from .layout import Layout, Segment
+from .providers.base import AsyncWorkerIdProvider, Lease, WorkerIdProvider
+from .report import LayoutReport
+from .stats import GeneratorStats
+
+if TYPE_CHECKING:
+    from .settings import SnowflakeOptions as SnowflakeOptions
+    from .settings import SnowflakeSettings as SnowflakeSettings
+
+try:
+    __version__: str = version("snowflakekit")
+except PackageNotFoundError:  # pragma: no cover - running from a source tree
+    __version__ = "0+unknown"
+
+# Loaded on first access; they need the [settings] extra (pydantic).
+_LAZY: dict[str, str] = {
+    "SnowflakeOptions": ".settings",
+    "SnowflakeSettings": ".settings",
+}
 
 __all__ = [
-    "SnowflakeGenerator",
+    "DEFAULT_EPOCH_MS",
+    "AsyncWorkerIdProvider",
+    "Clock",
+    "ClockError",
+    "ClockMovedBackwardsError",
+    "ConfigError",
+    "DecodeError",
+    "EpochInFutureError",
+    "ForkedGeneratorError",
+    "GeneratorStats",
+    "InsecureWorkerIdWarning",
+    "Layout",
+    "LayoutReport",
+    "Lease",
+    "LeaseError",
+    "LeaseExpiredError",
+    "LeaseLostError",
+    "MissingExtraError",
+    "MonotonicClock",
+    "NoWorkerIdAvailableError",
+    "ProviderError",
+    "Segment",
     "SnowflakeConfig",
+    "SnowflakeError",
+    "SnowflakeGenerator",
+    "SnowflakeInfo",
+    "SnowflakeLayoutWarning",
+    "SystemClock",
+    "TimeExhaustedError",
+    "WorkerIdProvider",
+    "__version__",
+    "encoding",
+    "parse",
+    "presets",
 ]
+
+
+def __getattr__(name: str) -> object:
+    module = _LAZY.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(importlib.import_module(module, __name__), name)
+
+
+def __dir__() -> list[str]:
+    return sorted([*globals(), *_LAZY])
