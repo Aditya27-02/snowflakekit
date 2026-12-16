@@ -1,0 +1,313 @@
+---
+title: Worker IDs
+description: How to give every generator process its own node and worker ID, which provider fits which deployment, and what each one guarantees.
+---
+
+# Worker IDs
+
+Two processes that issue IDs with the same node ID and worker ID in the same time unit can produce the same ID. Everything on this page is about stopping that. A generator gets its `(node_id, worker_id)` pair from the `worker_ids` argument:
+
+```python
+from snowflakekit import SnowflakeConfig, SnowflakeGenerator
+
+config = SnowflakeConfig()  # 5 node bits, 5 worker bits: 1024 combinations
+
+SnowflakeGenerator(config)                          # uses config.node_id / config.worker_id
+SnowflakeGenerator(config, worker_ids=7)            # worker 7, node from the config
+SnowflakeGenerator(config, worker_ids=(2, 7))       # node 2, worker 7
+SnowflakeGenerator(config, worker_ids=lambda: 9)    # a callable returning either form
+```
+
+Anything else is a provider: an object with `acquire(config)`, `renew(lease, last_timestamp_ms)` and `release(lease, last_timestamp_ms)`. There are two kinds.
+
+- **Static providers** compute the ID once from something the process already knows (an environment variable, a pod ordinal, the hostname). The lease never expires, and nothing stops two processes from being given the same value if your deployment gets it wrong.
+- **Lease providers** claim a slot in a shared backend (a lock file, a SQL row, a Redis key, a ZooKeeper znode, an etcd key). The slot is exclusive while the lease is alive, expires if the process dies, and carries the last issued timestamp to the next holder. The generator renews the lease in the background and stops issuing IDs before the lease can expire. See [clock, fork and fencing](clock-fork-fencing.md).
+
+## Which provider should I use
+
+| Deployment | Use | Kind | Why |
+| --- | --- | --- | --- |
+| One process | `worker_ids=0` (or nothing) | static | Nothing else issues IDs. |
+| Gunicorn / uvicorn workers on one host | `SlotProvider` | lease (local) | Each worker claims its own lock file; a crashed worker frees its slot at once. |
+| Kubernetes StatefulSet | `K8sOrdinalProvider` | static | Pod ordinals are stable and unique inside the set. |
+| Kubernetes Deployment | `RedisProvider`, `PostgresProvider`, `MySQLProvider`, `ZooKeeperProvider` or `EtcdProvider` | lease | Pod names are random and replaced on every rollout. Use the backend you already run. |
+| Autoscaling groups, many hosts | Same lease providers as above | lease | Slots return to the pool when an instance dies. |
+| Several StatefulSets or clusters | `CompositeProvider(node=..., worker=...)` | mixed | One part picks the node, the other the worker. |
+| Local tests | `MemoryRegistry` from `snowflakekit.testing` | lease (in memory) | Deterministic, driven by `FakeClock`. |
+
+Avoid `HostnameHashProvider` and `PrivateIPProvider` for anything that needs a uniqueness guarantee. They are for quick setups where you accept the collision odds below.
+
+## Static providers
+
+### Plain values and `EnvProvider`
+
+An int, a tuple or a callable is wrapped for you. `EnvProvider` reads `SNOWFLAKEKIT_WORKER_ID` (and optionally `SNOWFLAKEKIT_NODE_ID`) when the generator is created. A missing worker variable raises `ProviderError`; a non-integer or out-of-range value raises `ConfigError`.
+
+```python
+from snowflakekit import SnowflakeConfig, SnowflakeGenerator
+from snowflakekit.providers.env import EnvProvider
+
+environ = {"SNOWFLAKEKIT_WORKER_ID": "12", "SNOWFLAKEKIT_NODE_ID": "3"}
+provider = EnvProvider(environ=environ)  # omit environ to read os.environ
+
+with SnowflakeGenerator(SnowflakeConfig(), worker_ids=provider) as gen:
+    info = gen.parse(gen.next_id())
+    print(info.node_id, info.worker_id)
+```
+
+You choose the value, so uniqueness is your job: your deploy tooling must hand each process a different number. Install: nothing (core).
+
+### `K8sOrdinalProvider`
+
+Uses the StatefulSet pod ordinal as the slot. It looks for the ordinal in `POD_INDEX`, then in a trailing `-<digits>` of `POD_NAME`, then of `HOSTNAME`. With `offset=` you shift the range, for example to give a second StatefulSet its own block. The slot must fit the target's capacity or `acquire` raises `ConfigError`.
+
+```python
+from snowflakekit import SnowflakeConfig, SnowflakeGenerator
+from snowflakekit.providers.k8s import K8sOrdinalProvider
+
+environ = {"HOSTNAME": "orders-api-4"}  # what a StatefulSet pod sees
+provider = K8sOrdinalProvider(target="worker", environ=environ)
+
+with SnowflakeGenerator(SnowflakeConfig(), worker_ids=provider) as gen:
+    print(gen.worker_id)  # 4
+```
+
+Expose the pod index with the downward API so it does not depend on the hostname format:
+
+```yaml
+env:
+  - name: POD_INDEX
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.labels['apps.kubernetes.io/pod-index']
+```
+
+Limits: only StatefulSet pods have stable, unique ordinals. A Deployment's pods do not, so do not use this provider with one. Two StatefulSets sharing one provider configuration collide unless you give them different `offset` values. Install: nothing (core).
+
+### `PrivateIPProvider`
+
+Uses the low bits of the host's private IPv4 address as the slot: `int(ip) & (capacity - 1)`. The address comes from a UDP `connect()` to `10.255.255.255:1` (no packet is sent), then from `getaddrinfo(gethostname())`. Pass `ip=` to skip discovery. The default target is `"node"`.
+
+Limits: IDs are unique only inside one network block. With 5 bits, hosts in the same /27 are safe; with 8 bits, the same /24; with 16 bits, the same /16. Two hosts in different blocks that share low bits collide. Several processes on one host share the address, so they share the slot too: combine it with `SlotProvider` through `CompositeProvider`. Install: nothing (core).
+
+### `HostnameHashProvider`
+
+Hashes the hostname with BLAKE2b into a slot. It emits `InsecureWorkerIdWarning` on every acquire because two hostnames can hash to the same slot. Install: nothing (core).
+
+With `n` hosts and `N` slots the chance that at least one pair collides is about `1 - exp(-n(n-1) / 2N)`:
+
+| Hosts | 32 slots (5 bits) | 256 slots (8 bits) | 1024 slots (10 bits) | 65536 slots (16 bits) |
+| --- | --- | --- | --- | --- |
+| 4 | 17% | 2% | 0.6% | 0.01% |
+| 10 | 77% | 16% | 4.3% | 0.07% |
+| 20 | 99.7% | 52% | 17% | 0.3% |
+| 40 | 100% | 98% | 53% | 1.2% |
+| 100 | 100% | 100% | 99.2% | 7.3% |
+
+Forty pods on the default 10-bit layout collide more often than not. This is the birthday problem; more bits only push it out.
+
+### Static providers and fork
+
+`EnvProvider`, `K8sOrdinalProvider`, `PrivateIPProvider`, `HostnameHashProvider`, plain ints, tuples and callables are all static. Re-reading an environment variable, a hostname or an IP address in a forked child returns the parent's value, so a child process that inherits a generator with a static ID raises `ForkedGeneratorError` on its next call. Create a new generator with a different ID in the child. See [clock, fork and fencing](clock-fork-fencing.md).
+
+## Lease providers
+
+All lease providers share these arguments where they apply:
+
+- `namespace`: separates independent ID spaces in one backend. Generators that must not collide use the same namespace; unrelated systems use different ones.
+- `target`: which ID the slot number fills. `"worker"` fills the worker ID and keeps the config's node ID, `"node"` the reverse, and `"combined"` (the default for the backend providers) maps the slot to both, giving `node_capacity * worker_capacity` slots.
+- `ttl_s`: lease length in seconds (default 30). The generator renews every `ttl_s / 3` and stops issuing IDs `ttl_s / 5` before the deadline.
+
+Every provider raises `NoWorkerIdAvailableError` when all slots are taken and `ProviderError` when the backend fails.
+
+### `SlotProvider` (one host, no server)
+
+Claims the first free lock file `<dir>/<namespace>-<n>.lock` with `fcntl.flock`. The kernel frees the lock when the process exits or dies, so there is no TTL and no heartbeat. POSIX only (it raises `ProviderError` on Windows). The default directory is `$XDG_RUNTIME_DIR/snowflakekit`, else a private directory under the temp directory.
+
+```python
+import tempfile
+
+from snowflakekit import SnowflakeConfig, SnowflakeGenerator
+from snowflakekit.providers.slots import SlotProvider
+
+with tempfile.TemporaryDirectory() as lock_dir:
+    config = SnowflakeConfig()
+    with SnowflakeGenerator(config, worker_ids=SlotProvider(lock_dir)) as one:
+        with SnowflakeGenerator(config, worker_ids=SlotProvider(lock_dir)) as two:
+            print(one.worker_id, two.worker_id)  # 0 1
+```
+
+Limits: unique only among processes that see the same lock directory, which in a container means the same container or a shared volume. Lock files on a network filesystem (NFS) are not reliable. The slot is not re-acquired by the same lease after `fork()`; a forked child that asks for a new lease gets a different slot. Install: nothing (core).
+
+### SQL providers: `SqlLeaseProvider`, `PostgresProvider`, `MySQLProvider`
+
+One row per slot in a table `snowflakekit_workers(namespace, slot, owner, expires_at, last_ts)`. The **database clock decides expiry**; the client clock is never compared with a row. Each operation is one short transaction on a fresh connection. A table is created on first use unless you pass `create_table=False`.
+
+The generic engine takes any DB-API 2.0 connection factory and a dialect. SQLite ships built in, which is useful for single-host setups and tests:
+
+```python
+import os
+import sqlite3
+import tempfile
+
+from snowflakekit import SnowflakeConfig, SnowflakeGenerator
+from snowflakekit.providers.sql import SQLITE, SqlLeaseProvider
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, "leases.db")
+    provider = SqlLeaseProvider(
+        lambda: sqlite3.connect(path), dialect=SQLITE, ttl_s=30, target="worker"
+    )
+    with SnowflakeGenerator(SnowflakeConfig(), worker_ids=provider) as gen:
+        print(gen.worker_id, gen.next_id() > 0)
+```
+
+For Postgres and MySQL use the factories, which build the connection function for you:
+
+```python no-run
+from snowflakekit.providers.postgres import PostgresProvider
+from snowflakekit.providers.mysql import MySQLProvider
+
+pg = PostgresProvider("postgresql://app:secret@db:5432/app", ttl_s=30)
+my = MySQLProvider(host="db", user="app", password="secret", database="app")
+```
+
+Install: `pip install 'snowflakekit[postgres]'` (psycopg 3) or `pip install 'snowflakekit[mysql]'` (PyMySQL). SQLite needs no extra.
+
+Limits: every acquire, renew and release opens a connection, so size your connection limit for one connection per generator every `ttl_s / 3` seconds. MySQL needs matched-row counts; `MySQLProvider` sets `CLIENT.FOUND_ROWS` and compares against `UTC_TIMESTAMP(6)`, so session time zones do not matter. If you build `SqlLeaseProvider(connect, dialect=MYSQL)` by hand you must set that flag yourself. The table name is validated and interpolated; every value is a bound parameter.
+
+### `AsyncPostgresProvider` (asyncpg)
+
+The same table and lease semantics as `PostgresProvider`, but with coroutine `acquire`, `renew` and `release` on top of asyncpg. Use it with `anext_id()` in an async application that already runs asyncpg. Install: `pip install 'snowflakekit[asyncpg]'`. Import it from `snowflakekit.providers.asyncpg`. A generator with an async provider must use `astart()`, `anext_id()` and `aclose()`; the sync methods raise `TypeError`. Psycopg and asyncpg providers can share a table and namespace.
+
+### `RedisProvider` and `AsyncRedisProvider`
+
+Each slot is a key holding the owner token with a millisecond TTL. Acquire, renew and release are each one Lua script, so ownership cannot change between the check and the write. The last issued timestamp for each slot lives in a hash. Pass a client you already have:
+
+```python no-run
+import redis
+import redis.asyncio
+
+from snowflakekit import SnowflakeConfig, SnowflakeGenerator
+from snowflakekit.providers.redis import AsyncRedisProvider, RedisProvider
+
+sync_gen = SnowflakeGenerator(
+    SnowflakeConfig(),
+    worker_ids=RedisProvider(redis.Redis(host="redis"), namespace="orders"),
+)
+
+async_gen = SnowflakeGenerator(
+    SnowflakeConfig(),
+    worker_ids=AsyncRedisProvider(redis.asyncio.Redis(host="redis"), namespace="orders"),
+)
+```
+
+Install: `pip install 'snowflakekit[redis]'`. Limits: namespaces must not contain `{` or `}` (they are Redis Cluster hash tags, which keep all keys of a namespace on one node). When the table is nearly full an acquire costs O(capacity) inside Redis. Redis is not a consensus system: a failover to a replica that missed the write, or an operator deleting a key, can free a slot while its holder still believes it owns it (see the residual window in [clock, fork and fencing](clock-fork-fencing.md)).
+
+### `ZooKeeperProvider`
+
+The ZooKeeper **session is the lease**. A slot is the ephemeral znode `{root}/{namespace}/workers/{slot}`, which ZooKeeper deletes when the session ends. `ttl_s` is not an argument: the client's session timeout is the TTL.
+
+```python no-run
+from kazoo.client import KazooClient
+
+from snowflakekit import SnowflakeConfig, SnowflakeGenerator
+from snowflakekit.providers.zookeeper import ZooKeeperProvider
+
+client = KazooClient(hosts="zk1:2181,zk2:2181", timeout=15)
+client.start()
+gen = SnowflakeGenerator(SnowflakeConfig(), worker_ids=ZooKeeperProvider(client))
+```
+
+Install: `pip install 'snowflakekit[zookeeper]'`. Limits: use one provider per client (one client is one session). Keep the session timeout at or below 40 s; a larger value gets `InsecureWorkerIdWarning`, because the server may clamp it lower than the generator assumes. Beyond the time deadline, the provider also stops IDs the moment the connection is suspended or the session is lost.
+
+### `EtcdProvider`
+
+Slots are keys attached to an etcd lease. etcd deletes the key when the lease expires or is revoked.
+
+```python no-run
+from etcd3gw import Etcd3Client
+
+from snowflakekit import SnowflakeConfig, SnowflakeGenerator
+from snowflakekit.providers.etcd import EtcdProvider
+
+client = Etcd3Client(host="etcd", port=2379)
+gen = SnowflakeGenerator(SnowflakeConfig(), worker_ids=EtcdProvider(client, ttl_s=30))
+```
+
+Install: `pip install 'snowflakekit[etcd]'`. Limits: it uses the HTTP gateway through `etcd3gw`. The etcd lease is `ceil(ttl_s)` seconds (at least 1), while the local deadline uses `ttl_s`, so the local side is never later than the server's.
+
+### Capacity
+
+A lease provider can hold only as many generators as it has slots. With the default layout, `target="worker"` gives 32 slots, `target="node"` 32, and `"combined"` 1024. When all are taken, `acquire` raises `NoWorkerIdAvailableError`. Slots are returned on `close()`, or after the TTL if the process died. A restart within the TTL may therefore briefly get a different slot than before; that is fine, because the next holder inherits the last timestamp of whichever slot it gets.
+
+## Combining providers
+
+`CompositeProvider(node=..., worker=...)` takes the node ID from one provider and the worker ID from another. The node is acquired first. If the worker acquire fails, the node lease is released. The combined lease expires with the earlier of the two parts, and `last_timestamp_ms` is the larger. It supports synchronous providers only.
+
+The usual pairing is a Kubernetes StatefulSet for the node and a per-pod slot for gunicorn workers:
+
+```python
+import tempfile
+
+from snowflakekit import SnowflakeConfig, SnowflakeGenerator
+from snowflakekit.providers.composite import CompositeProvider
+from snowflakekit.providers.k8s import K8sOrdinalProvider
+from snowflakekit.providers.slots import SlotProvider
+
+with tempfile.TemporaryDirectory() as lock_dir:
+    provider = CompositeProvider(
+        node=K8sOrdinalProvider(target="node", environ={"POD_INDEX": "3"}),
+        worker=SlotProvider(lock_dir, target="worker"),
+    )
+    with SnowflakeGenerator(SnowflakeConfig(), worker_ids=provider) as gen:
+        info = gen.parse(gen.next_id())
+        print(info.node_id, info.worker_id)  # 3 0
+```
+
+Pod 3 gets node 3, and each process in the pod gets its own worker ID from the lock files. A composite is static only if both parts are static, so a composite with a `SlotProvider` part is a lease provider and a forked child re-acquires.
+
+## Writing your own provider
+
+A provider is any object with three methods. Return a `Lease` from `acquire` and `renew`. Set `expires_at` from `clock.monotonic()` read **before** the request plus the TTL, so the local deadline is never later than the backend's. Raise `LeaseLostError` from `renew` when you find the slot is no longer yours. Raise `NoWorkerIdAvailableError` when nothing is free. A Consul recipe, using a session with a TTL and one key per slot:
+
+```python no-run
+import time
+import consul
+from snowflakekit import Lease, LeaseLostError, NoWorkerIdAvailableError, SnowflakeConfig
+
+class ConsulProvider:
+    def __init__(self, client: consul.Consul, ttl_s: float = 30.0) -> None:
+        self.c, self.ttl = client, ttl_s
+
+    def acquire(self, config: SnowflakeConfig) -> Lease:
+        before = time.monotonic()
+        sid = self.c.session.create(ttl=int(self.ttl), behavior="delete")
+        for slot in range(config.max_worker_id + 1):
+            if self.c.kv.put(f"snowflakekit/{slot}", sid, acquire=sid):
+                last = self.c.kv.get(f"snowflakekit/last_ts/{slot}")[1]
+                ts = int(last["Value"]) if last else None
+                return Lease(config.node_id, slot, before + self.ttl, self.ttl, ts, sid)
+        raise NoWorkerIdAvailableError("every slot is held")
+
+    def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:
+        before = time.monotonic()
+        if not self.c.session.renew(lease.token):
+            raise LeaseLostError("consul session expired")
+        self.c.kv.put(f"snowflakekit/last_ts/{lease.worker_id}", str(last_timestamp_ms))
+        return Lease(lease.node_id, lease.worker_id, before + self.ttl, self.ttl, None, lease.token)
+
+    def release(self, lease: Lease, last_timestamp_ms: int) -> None:
+        self.c.kv.put(f"snowflakekit/last_ts/{lease.worker_id}", str(last_timestamp_ms))
+        self.c.session.destroy(lease.token)
+```
+
+Fencing applies to it with no extra work. The generator wraps any provider that is not static in a lease manager, which runs `renew` every `ttl / 3`, stops issuing IDs `ttl / 5` before `expires_at`, and floors the next holder's first ID at the `last_timestamp_ms` you return from `acquire`. Two things are yours to get right: the deadline must be conservative (read the monotonic clock before the request), and the backend must not free the slot before that deadline. The recipe above is a sketch: it keeps `last_ts` as a plain overwrite, which is not safe if a stale holder writes after a new one; a real provider stores the maximum with a compare-and-set. Validate your provider with `snowflakekit.testing.provider_conformance` (or `aprovider_conformance` for an async one).
+
+## Checklist
+
+- Pick a **namespace** per system, and keep it fixed across deploys.
+- Pick `ttl_s` from how long you can tolerate no IDs after a backend outage, not from how fast you want failover. The default of 30 s fences at 24 s and renews every 10 s.
+- Call `gen.start()` (or `await gen.astart()`) at startup so a missing slot fails the boot, not the first request.
+- Call `gen.close()` (or `await gen.aclose()`) on shutdown so the slot and the last timestamp are handed over at once.
+- Read `gen.stats()` for `lease_acquisitions` and `lease_renew_failures` and alert on failures.

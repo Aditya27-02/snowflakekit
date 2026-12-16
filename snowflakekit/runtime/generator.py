@@ -134,6 +134,11 @@ class SnowflakeGenerator:
         return self._config
 
     @property
+    def is_async(self) -> bool:
+        """Whether the worker-ID provider is async (use ``anext_id``)."""
+        return self._async_provider
+
+    @property
     def node_id(self) -> int:
         """The node ID currently in use.
 

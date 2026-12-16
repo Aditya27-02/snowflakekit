@@ -1,0 +1,172 @@
+---
+title: Clock, fork and fencing
+description: How snowflakekit keeps IDs unique when leases expire, clocks jump or processes fork, and what it cannot protect you from.
+---
+
+# Clock, fork and fencing
+
+A Snowflake ID is unique only if no two generators issue the same `(time unit, node, worker, sequence)`. Three things can break that: two processes holding the same worker ID, a clock that goes backwards, and a process that forks and shares its parent's state. This page explains how each is handled.
+
+## Leases and self-fencing
+
+A lease provider (see [worker IDs](worker-ids.md)) hands a generator a `Lease` with a local deadline, `expires_at`, measured on the monotonic clock. The deadline is read **before** the request to the backend plus `ttl_s`, so it is never later than the backend's own deadline. The generator then acts on its own, without asking the backend, on every ID:
+
+```text
+time ->   0            10           20     24         30
+          |-------------|------------|------|----------|
+          acquire       renew        renew  FENCE      backend frees the slot
+                        (ttl/3)      (ttl/3) (ttl/5 before expiry)
+```
+
+For `ttl_s=30`:
+
+- **Heartbeat, every `ttl / 3` (10 s).** A daemon thread (sync provider) or an asyncio task (async provider) renews the lease. It holds only a weak reference to the manager, so a generator you forget to close does not stay alive for it.
+- **Fence, `ttl / 5` before the deadline (24 s).** From this moment the generator stops issuing IDs, even if every renewal has been failing. The next call tries a renewal itself; if that fails it raises `LeaseExpiredError`. The margin is at least one time unit plus, under the `logical` policy, `max_backwards_ms`, because the last ID before the fence can carry a timestamp up to that far past it.
+- **Backend deadline (30 s).** Only now can another process take the slot. By then this one has been silent for 6 s.
+
+A failed renewal keeps the old lease until the fence. A `LeaseLostError` (the backend says the slot belongs to someone else) drops the lease at once, and the next call acquires a new slot, with a new worker ID. IDs keep increasing across the switch: the generator moves to a later time unit before the first ID under the new slot.
+
+You can watch this with the in-memory registry and a fake clock, with no real waiting:
+
+```python
+from snowflakekit import LeaseExpiredError, SnowflakeGenerator
+from snowflakekit.testing import FakeClock, MemoryRegistry
+
+clock = FakeClock()
+registry = MemoryRegistry(clock)
+provider = registry.provider(ttl_s=30, fail_renew=True)  # every renewal fails
+
+gen = SnowflakeGenerator(worker_ids=provider, clock=clock)
+gen.next_id()
+clock.advance(23_000)   # 23 s: still before the fence
+gen.next_id()
+clock.advance(2_000)    # 25 s: past the fence at 24 s
+try:
+    gen.next_id()
+except LeaseExpiredError as error:
+    print("fenced:", error)
+print(gen.stats().lease_renew_failures)  # 1
+gen.close()
+```
+
+Provider-specific fences add to the time fence. The ZooKeeper provider fences the moment its connection is suspended or its session is lost, because the server may have negotiated a shorter session than the local deadline assumes.
+
+## Handover and the last timestamp
+
+When a holder renews or releases a slot, it stores the largest timestamp it ever issued under that slot. The next holder of the slot receives it in `Lease.last_timestamp_ms` and starts no earlier than the next time unit after it. So even if the new holder's clock is behind the old one's, the new IDs sort after the old ones and never repeat a time unit with the same worker ID.
+
+```python
+from snowflakekit import SnowflakeGenerator
+from snowflakekit.testing import FakeClock, MemoryRegistry
+
+clock = FakeClock()
+registry = MemoryRegistry(clock)  # the shared backend
+
+old = SnowflakeGenerator(worker_ids=registry.provider(), clock=clock)
+last_old = old.next_ids(3)[-1]
+old_ids = (old.node_id, old.worker_id)
+old.close()  # release stores the last timestamp for the slot
+
+new = SnowflakeGenerator(worker_ids=registry.provider(), clock=clock)
+first_new = new.next_id()
+print(old_ids == (new.node_id, new.worker_id))  # same slot
+print(first_new > last_old)                      # strictly increasing
+print(new.parse(last_old).timestamp_ms, new.parse(first_new).timestamp_ms)
+new.close()
+```
+
+The clock does not move in this example, yet the new holder's first ID is one millisecond later than the old holder's last.
+
+## The residual window
+
+Self-fencing makes IDs safe on one assumption, and you should know it:
+
+**The backend never frees a slot before the holder's local deadline.**
+
+If the backend frees a slot early while the holder is still issuing, a second process can acquire the same worker ID, and both can issue IDs until the first holder's next renewal fails (at most `ttl / 3` later, or at the fence). This can happen when:
+
+- Redis fails over to a replica that had not yet received the `SET` for the key.
+- Someone deletes the Redis key or the SQL row by hand.
+- An operator revokes the etcd lease.
+- A ZooKeeper session is closed from another client.
+- The backend host's clock jumps and a SQL database decides a row has expired early.
+
+In these cases the holder's renewal fails with `LeaseLostError` and it moves to another slot, but IDs issued in the gap can duplicate. Reduce the risk by running the backend with synchronous replication (or a single primary), by not deleting keys by hand, and by keeping `ttl_s` short enough that the gap is small. If you cannot accept any risk, put a unique constraint on the ID column; collisions then fail loudly instead of corrupting data.
+
+Static providers have no such window to monitor, but they have a larger one: nothing stops two processes being given the same value. Uniqueness is whatever your deployment guarantees.
+
+## Clock policies
+
+Wall clocks go backwards: NTP corrections, VM migrations, leap-second smearing. `SnowflakeConfig.clock_backwards` chooses the response when the clock is behind the last issued time unit.
+
+| Policy | Behaviour | Raises |
+| --- | --- | --- |
+| `"wait"` (default) | Sleep until the clock catches up, if the gap is within `max_backwards_ms` (default 10 ms). Sequence exhaustion within a unit also waits for the next unit. | `ClockMovedBackwardsError` when the gap exceeds `max_backwards_ms`. |
+| `"raise"` | Never wait; fail at once. | `ClockMovedBackwardsError` for any backwards step. |
+| `"logical"` | Keep issuing IDs on a logical clock: reuse the last time unit and continue the sequence. Under sequence exhaustion it borrows up to `max_backwards_ms` of future time, then waits. | `ClockMovedBackwardsError` only when the real clock is behind by more than `max_backwards_ms`. |
+
+`on_clock_skew=callback` receives the size of each backwards step in milliseconds, outside the generator lock, which is the place to export a metric. `gen.stats().clock_backwards_events` counts them.
+
+```python
+from snowflakekit import ClockMovedBackwardsError, SnowflakeConfig, SnowflakeGenerator
+from snowflakekit.testing import FakeClock
+
+clock = FakeClock()
+gen = SnowflakeGenerator(SnowflakeConfig(clock_backwards="raise"), clock=clock)
+gen.next_id()
+clock.set_ms(clock.now_ms() - 5)  # NTP steps the clock back 5 ms
+try:
+    gen.next_id()
+except ClockMovedBackwardsError as error:
+    print(error.behind_ms, error.limit_ms)  # 5 10
+```
+
+Set `clock="monotonic"` to derive wall time from a monotonic clock anchored at startup. It never goes backwards, but it drifts from real time and does not follow NTP, so it suits short-lived processes and tests better than long-running services.
+
+## Fork rules
+
+`os.fork()` copies a generator's memory into the child, including its lock, its sequence counter and its worker ID. Gunicorn with `--preload`, `multiprocessing` with the `fork` start method and Celery's prefork pool all do this. A child that kept using the parent's generator would issue the same IDs as the parent. snowflakekit registers an at-fork hook on POSIX and acts according to where the worker ID came from:
+
+| Worker ID source | In the forked child |
+| --- | --- |
+| Int, tuple, callable | `ForkedGeneratorError` on the next call. |
+| `EnvProvider`, `K8sOrdinalProvider`, `PrivateIPProvider`, `HostnameHashProvider` | `ForkedGeneratorError`. The child's environment, hostname, pod ordinal and IP address are the parent's, so re-reading them would return the same ID. |
+| `CompositeProvider` of only static parts | `ForkedGeneratorError`. |
+| Lease provider (`SlotProvider`, SQL, Redis, ZooKeeper, etcd, `AsyncPostgresProvider`) | The child drops the parent's lease **without releasing it** (the parent still owns it), resets its lock and acquires a new lease on its next call. It gets a different worker ID. |
+| `CompositeProvider` with at least one lease part | Re-acquires, like a lease provider. |
+
+The generator's lock is replaced in the child, not acquired, because the thread that held it at fork time does not exist there. The heartbeat thread does not exist in the child either; the child starts its own after re-acquiring.
+
+Under `spawn` and `forkserver` (the default on macOS and Windows) the child does not inherit the generator at all; it builds its own.
+
+The practical rule: with a pre-fork server, give the generator a lease provider and create it before or after forking, as you like, or create it per worker after the fork (gunicorn's `post_fork` hook). With a static ID, always create the generator inside the worker.
+
+```python no-run
+# gunicorn.conf.py: one generator per worker, each claiming its own slot after the fork
+from snowflakekit import SnowflakeGenerator
+from snowflakekit.providers.slots import SlotProvider
+
+generator = None
+
+def post_fork(server, worker):
+    global generator
+    generator = SnowflakeGenerator(worker_ids=SlotProvider(target="worker"))
+    generator.start()
+```
+
+`SlotProvider` survives restarts without extra state: a dead worker's lock file is free again the moment the process exits. Call `gen.close()` (or let the context manager do it) in the process that owns the lease. A forked child that closes an inherited lease-provider generator never releases the parent's lease.
+
+## Shutdown
+
+`close()` and `aclose()` release the lease and store the last timestamp so the next holder starts immediately instead of waiting for the TTL. An `atexit` hook releases leases of generators you forgot to close, best effort and only in the process that acquired them. `SIGKILL`, a crash or a power loss skip it, which is what the TTL is for.
+
+## Quick reference
+
+| Error | When |
+| --- | --- |
+| `LeaseExpiredError` | The lease is inside its fence window and the renewal failed, or the backend answered too slowly for `ttl_s`. |
+| `LeaseLostError` | A renewal found the slot belongs to someone else. The generator takes a new slot. |
+| `NoWorkerIdAvailableError` | Every slot is held. |
+| `ProviderError` | The backend failed (network, SQL error, missing variable). |
+| `ForkedGeneratorError` | A forked child used a static-ID generator it inherited. |
+| `ClockMovedBackwardsError` | The clock went back farther than the policy allows. |

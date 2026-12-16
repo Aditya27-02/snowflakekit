@@ -4,10 +4,33 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.0.0] - unreleased
+
+**Major release — breaking changes.** The license also changes from MIT to Apache-2.0; the 0.1.x releases remain MIT.
+
+### Migration from 0.1.x
+
+The full guide, with runnable examples, is in [docs/migration.md](docs/migration.md).
+
+| 0.1.x | 1.0.0 |
+| --- | --- |
+| `epoch` | `epoch_ms` |
+| `total_bits` (a setting) | derived; give `sequence_bits` explicitly |
+| `generate()` | `anext_id()` / `next_id()` (return `SnowflakeID`) |
+| `extract_snowflake_info()` | `parse()`, returning `SnowflakeInfo` (UTC `datetime`, raw `timestamp_ms`) |
+| static `encode_base62` / `decode_base62` | `snowflakekit.encoding.BASE62` |
+| Python 3.7+ | Python >=3.11 |
+| none | env prefix `SNOWFLAKEKIT_` |
+
+The default layout is now Twitter-style 41/5/5/12 bits, signed, with the same epoch value (`1723323246031`). To keep producing IDs in the 0.1.x layout, pass the explicit config `SnowflakeConfig(epoch_ms=1723323246031, time_bits=39, node_bits=7, worker_bits=5, sequence_bits=13, signed=False)`. Warning: that layout passes 2^63 on 2033-04-27. There is no legacy preset or alias.
+
+### New extras
+`settings`, `pydantic`, `sqlalchemy`, `django`, `tortoise`, `redis`, `postgres` (`psycopg[binary]`), `asyncpg`, `mysql`, `zookeeper` and `etcd`; `all` installs every one.
 
 ### Changed
-- License changed from MIT to Apache-2.0 starting with 1.0.0; 0.1.x releases remain MIT.
+- License changed from MIT to Apache-2.0; 0.1.x releases remain MIT.
+- Default layout is Twitter-style 41/5/5/12, signed, with the same epoch value; Python >=3.11; env prefix `SNOWFLAKEKIT_`.
+- `generate()` is replaced by `next_id()` / `anext_id()`.
 
 ### Added
 - Batch 1 core pieces: `SnowflakeConfig` (validation, `describe()`, `from_env`, `from_mapping`), `Layout` and `Segment`, `LayoutReport`, the pure sequencer (`SequencerState`, `step`, `step_batch`, `skew_ms`), clocks (`SystemClock`, `MonotonicClock`), presets (`twitter`, `sonyflake`, `discord`, `instagram`, `mastodon`, `js_safe`, `bits32`, `bits48`, `bits96`), `parse` and `SnowflakeInfo`, `encoding`, the error hierarchy, `GeneratorStats`, the provider base types, `MemoryRegistry`/`MemoryProvider` and a provider conformance suite.
@@ -19,13 +42,22 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Fork safety: a generator whose worker ID comes from inherited process state (an int, tuple or callable, `EnvProvider`, `HostnameHashProvider`, `K8sOrdinalProvider`, `PrivateIPProvider`, or a `CompositeProvider` made only of such parts) raises `ForkedGeneratorError` in a forked child instead of reusing the parent's ID. Lease providers re-acquire a new ID in the child.
 - Batch 3 extras providers, importable from `snowflakekit.providers` without loading their dependency: `RedisProvider` and `AsyncRedisProvider` (`[redis]`, Lua scripts under one Cluster hash tag), `PostgresProvider` and the `POSTGRES` dialect (`[postgres]`, now `psycopg[binary]`), `MySQLProvider` and the `MYSQL` dialect (`[mysql]`), `ZooKeeperProvider` (`[zookeeper]`, ephemeral znodes; the session is the lease) and `EtcdProvider` (`[etcd]`, etcd leases). Each raises `MissingExtraError` with the pip hint when its package is missing.
 - `SnowflakeOptions` and `SnowflakeSettings` (`[settings]`, pydantic-settings): configure a generator from init kwargs, `SNOWFLAKEKIT_*` env vars or a `.env` file, with a `worker_id_strategy` (`static`, `env`, `k8s`, `ip`, `slot`, `hostname`).
-- An `[asyncpg]` extra (`asyncpg>=0.30`), included in `[all]`, reserved for the asyncpg provider.
+- An `[asyncpg]` extra (`asyncpg>=0.30`), included in `[all]`, for the asyncpg provider.
 - End-to-end fencing: the generator, `LeaseManager` and the fork registry are tested together for failover (no overlapping IDs between the old and new holder of a slot) and real `fork()` with lease providers.
 - Providers may define `lease_fenced(lease) -> bool` (no I/O); `LeaseManager` checks it on every ID. `ZooKeeperProvider` uses it to stop issuing IDs as soon as its connection is suspended or its session is lost, and warns (`InsecureWorkerIdWarning`) when the client's session timeout is above 40 s, ZooKeeper's default `maxSessionTimeout`.
+- `AsyncPostgresProvider` (`[asyncpg]`, `snowflakekit.providers.asyncpg`), an async lease provider on asyncpg that takes a DSN or an existing pool; importable from `snowflakekit.providers`.
+- `SnowflakeIDStr` (`[pydantic]`, `snowflakekit.integrations.pydantic`): an `int` in Python, a string in JSON, with a `string` JSON schema.
+- SQLAlchemy helpers `snowflake_column()` and `snowflake_mapped_column()` (`[sqlalchemy]`, `snowflakekit.integrations.sqlalchemy`): a `BIGINT` primary key defaulting to `gen.next_id`; layouts wider than 63 bits raise `ConfigError`.
+- Django (`snowflakekit.integrations.django.SnowflakeField`) and Tortoise ORM (`snowflakekit.integrations.tortoise.SnowflakeField`) model fields that fill the ID on insert, from an explicit `generator=` or a shared one built from `SnowflakeConfig.from_env()`.
+- `SnowflakeGenerator.is_async`: whether the worker-ID provider is async-only.
+- The `snowflakekit` command (also `python -m snowflakekit`) with `generate`, `inspect`, `layout`, `encode` and `decode`.
+- Guides in `docs/` (layouts, encodings, choosing an ID, worker IDs, clock/fork/fencing, integrations, dependency injection, migration) and examples in `examples/`; every runnable code block in `README.md` and `docs/` is executed by the test suite.
+- CI on Linux (Python 3.11 to 3.14), macOS, Windows and free-threaded 3.14, integration tests against real services, and a tag-triggered release workflow using PyPI Trusted Publishing.
 
 ### Fixed
 - `SqlLeaseProvider` replaces its table-creation lock in a forked child, so a fork during the first `CREATE TABLE` no longer deadlocks the child.
-- `generate()` no longer wraps the time field silently: it raises `OverflowError` when the time bits are exhausted and `ValueError` when the epoch is in the future.
+- `SnowflakeConfig.end_of_life` no longer raises `OverflowError` for layouts that outlive year 9999 (`mastodon`, `bits96`); it is clamped to `datetime.max`, as in `describe()`.
+- ID generation no longer wraps the time field silently: it raises `OverflowError` when the time bits are exhausted and `ValueError` when the epoch is in the future.
 
 ### Removed
 - Legacy `setup.py` and `setup.config`; `pyproject.toml` is the only build config.

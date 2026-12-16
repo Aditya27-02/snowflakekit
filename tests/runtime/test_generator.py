@@ -337,6 +337,18 @@ def test_next_ids_one_lock_per_run(fake_clock: FakeClock) -> None:
     assert calls == 1
 
 
+def test_is_async_reflects_provider() -> None:
+    class AsyncProv:
+        async def acquire(self, config: object) -> Lease: ...
+
+        async def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease: ...
+
+        async def release(self, lease: Lease, last_timestamp_ms: int) -> None: ...
+
+    assert SnowflakeGenerator(worker_ids=1).is_async is False
+    assert SnowflakeGenerator(worker_ids=AsyncProv()).is_async is True
+
+
 async def test_async_paths(fake_clock: FakeClock) -> None:
     gen = SnowflakeGenerator(small_seq(), clock=fake_clock)
     single = [await gen.anext_id() for _ in range(6)]

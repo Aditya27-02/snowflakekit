@@ -1,7 +1,7 @@
 """Worker-ID providers.
 
 Names are imported lazily, so importing this package never imports an
-optional dependency (redis, psycopg, PyMySQL, kazoo, etcd3gw).
+optional dependency (redis, psycopg, asyncpg, PyMySQL, kazoo, etcd3gw).
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import importlib
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from .asyncpg import AsyncPostgresProvider
     from .base import (
         AsyncWorkerIdProvider,
         CallableProvider,
@@ -61,6 +62,7 @@ _EXPORTS: dict[str, str] = {
     "AsyncRedisProvider": "redis",
     "POSTGRES": "postgres",
     "PostgresProvider": "postgres",
+    "AsyncPostgresProvider": "asyncpg",
     "MYSQL": "mysql",
     "MySQLProvider": "mysql",
     "ZooKeeperProvider": "zookeeper",
@@ -71,6 +73,7 @@ __all__ = [
     "MYSQL",
     "POSTGRES",
     "SQLITE",
+    "AsyncPostgresProvider",
     "AsyncRedisProvider",
     "AsyncWorkerIdProvider",
     "CallableProvider",

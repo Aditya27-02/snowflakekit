@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import time
 import warnings
+from datetime import UTC, datetime
 
 import pytest
 
@@ -133,3 +134,12 @@ def test_no_warning_for_default() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         SnowflakeConfig()
+
+
+@pytest.mark.parametrize("name", ["mastodon", "bits96"])
+def test_end_of_life_clamped_beyond_year_9999(name: str) -> None:
+    from snowflakekit.presets import get_preset
+
+    cfg = get_preset(name)
+    assert cfg.end_of_life == datetime.max.replace(tzinfo=UTC)
+    assert cfg.describe().end_of_life == cfg.end_of_life

@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help install hooks test test-integration lint sprint services-up services-down build check clean publish-test publish release
+.PHONY: help install hooks test test-integration lint sprint services-up services-down build check clean release
 
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
 COMPOSE := docker compose -f compose.test.yml
@@ -47,16 +47,10 @@ clean: ## Remove build artifacts and caches
 	rm -rf dist build *.egg-info .pytest_cache .mypy_cache .ruff_cache .coverage
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +
 
-publish-test: check ## Upload to TestPyPI
-	uv publish --publish-url https://test.pypi.org/legacy/
-
-publish: check ## Upload to PyPI
-	uv publish
-
-release: ## Run tests, publish to PyPI, then tag and push the version from pyproject.toml
+release: ## Run tests, then tag and push v<version> (no upload; the tag triggers the Trusted Publishing workflow)
 	@git diff --quiet && git diff --cached --quiet || (echo "Working tree not clean"; exit 1)
 	@git rev-parse "v$(VERSION)" >/dev/null 2>&1 && (echo "Tag v$(VERSION) already exists"; exit 1) || true
+	@git ls-remote --exit-code --tags origin "refs/tags/v$(VERSION)" >/dev/null 2>&1 && (echo "Tag v$(VERSION) already exists on origin"; exit 1) || true
 	$(MAKE) test
-	$(MAKE) publish
 	git tag -a "v$(VERSION)" -m "v$(VERSION)"
 	git push origin "v$(VERSION)"

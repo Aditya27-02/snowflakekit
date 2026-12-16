@@ -1,0 +1,427 @@
+"""Async PostgreSQL worker-ID leases over asyncpg (extra ``[asyncpg]``).
+
+:class:`AsyncPostgresProvider` is the async twin of
+:func:`~snowflakekit.providers.postgres.PostgresProvider`. It runs the same
+statements on the same table, built by
+:meth:`POSTGRES.statements() <snowflakekit.providers.sql.SqlDialect.statements>`,
+with the same claim order (free rows lowest first, then the lowest missing
+slot numbers), compare-owner renew and release, and ``last_ts`` stored as a
+maximum. See :mod:`snowflakekit.providers.sql` for the algorithm.
+
+Differences from the DB-API engine:
+
+- asyncpg uses ``$1..$n`` placeholders, so each ``%s`` of the shared SQL is
+  rewritten to ``$n`` in order (and ``%%`` to ``%``). Every value is a bound
+  parameter; only the validated table name is interpolated.
+- asyncpg reports affected rows in the command status (``"UPDATE 1"``,
+  ``"INSERT 0 1"``), which replaces ``cursor.rowcount``.
+- Each operation is one short transaction (``conn.transaction()``) on a
+  connection that is either opened from ``dsn`` and closed afterwards, or
+  borrowed from ``pool`` and given back.
+
+The database clock decides expiry (``now()``); the local
+:attr:`~snowflakekit.providers.base.Lease.expires_at` is ``clock.monotonic()``
+read before the request plus ``ttl_s``. asyncpg is imported when the provider
+is constructed, so this module imports without it.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+import re
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AbstractAsyncContextManager
+from typing import TYPE_CHECKING, Protocol, TypeVar, cast
+
+from ..errors import (
+    ConfigError,
+    LeaseLostError,
+    MissingExtraError,
+    NoWorkerIdAvailableError,
+    ProviderError,
+    SnowflakeError,
+)
+from ..runtime.clock import SystemClock
+from .base import Lease, SlotTarget, slot_capacity, split_slot
+from .postgres import POSTGRES
+from .sql import _ACQUIRE_ROUNDS, _default_owner, _SqlToken
+
+if TYPE_CHECKING:
+    from ..core.config import SnowflakeConfig
+    from ..runtime.clock import Clock
+
+__all__ = [
+    "AsyncPostgresProvider",
+    "AsyncpgConnection",
+    "AsyncpgPool",
+    "to_dollar_params",
+]
+
+_T = TypeVar("_T")
+_TARGETS = ("worker", "node", "combined")
+_PERCENT = re.compile(r"%(.?)", re.DOTALL)
+_STATUS_COUNT = re.compile(r"(\d+)\s*$")
+
+
+class AsyncpgConnection(Protocol):
+    """The subset of ``asyncpg.Connection`` the provider uses."""
+
+    async def execute(self, query: str, *args: object) -> str:
+        """Run a statement; return its command status."""
+        ...
+
+    async def fetch(self, query: str, *args: object) -> Sequence[Sequence[object]]:
+        """Run a query; return all rows."""
+        ...
+
+    async def fetchrow(self, query: str, *args: object) -> Sequence[object] | None:
+        """Run a query; return the first row or None."""
+        ...
+
+    def transaction(self) -> AbstractAsyncContextManager[object]:
+        """Return a transaction context manager."""
+        ...
+
+    async def close(self) -> None:
+        """Close the connection gracefully."""
+        ...
+
+    def terminate(self) -> None:
+        """Close the connection at once, without waiting."""
+        ...
+
+
+class AsyncpgPool(Protocol):
+    """The subset of ``asyncpg.Pool`` the provider uses."""
+
+    def acquire(self) -> AbstractAsyncContextManager[AsyncpgConnection]:
+        """Borrow a connection; it goes back to the pool on exit."""
+        ...
+
+
+def to_dollar_params(sql: str) -> str:
+    """Rewrite ``%s`` placeholders to asyncpg's ``$1..$n`` (and ``%%`` to ``%``).
+
+    Args:
+        sql: SQL in the ``format`` parameter style.
+
+    Returns:
+        The same SQL with numbered placeholders.
+
+    Raises:
+        ValueError: ``sql`` contains a ``%`` that is neither ``%s`` nor ``%%``.
+    """
+    n = 0
+
+    def sub(m: re.Match[str]) -> str:
+        nonlocal n
+        if m.group(1) == "%":
+            return "%"
+        if m.group(1) == "s":
+            n += 1
+            return f"${n}"
+        raise ValueError(f"unsupported placeholder %{m.group(1)} in {sql!r}")
+
+    return _PERCENT.sub(sub, sql)
+
+
+def _rowcount(status: str) -> int:
+    """Affected rows from an asyncpg command status (``"UPDATE 1"``)."""
+    m = _STATUS_COUNT.search(status or "")
+    return int(m.group(1)) if m else 0
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Statements:
+    create_table: str
+    select_slots: str
+    take_over: str
+    read_last_ts: str
+    insert: str
+    renew: str
+    release: str
+
+
+class AsyncPostgresProvider:
+    """Leases worker-ID slots as rows of a Postgres table, over asyncpg.
+
+    Give exactly one of ``dsn`` (each operation opens a connection with
+    ``asyncpg.connect(dsn)`` and closes it) or ``pool`` (an ``asyncpg.Pool``;
+    each operation borrows a connection). A pool belongs to the event loop
+    that created it, so use the provider from that loop.
+
+    Args:
+        dsn: libpq connection URL or DSN.
+        pool: An ``asyncpg`` pool to borrow connections from.
+        table: Table name (validated; it is interpolated into SQL).
+        namespace: Separates independent ID spaces in one table.
+        ttl_s: Lease length in seconds.
+        target: Which IDs the slot maps to.
+        owner: Owner token stored in the row; it must be unique per holder.
+            Defaults to a fresh ``"<hostname>:<pid>:<uuid4>"`` per acquire.
+        create_table: Create the table if it does not exist (on first use).
+        clock: Clock for local deadlines.
+
+    Raises:
+        MissingExtraError: asyncpg is not installed.
+        ConfigError: Not exactly one of ``dsn``/``pool``, or an invalid table
+            name, ``ttl_s``, ``target``, ``namespace`` or ``owner``.
+    """
+
+    def __init__(
+        self,
+        dsn: str | None = None,
+        *,
+        pool: AsyncpgPool | None = None,
+        table: str = "snowflakekit_workers",
+        namespace: str = "default",
+        ttl_s: float = 30.0,
+        target: SlotTarget = "combined",
+        owner: str | None = None,
+        create_table: bool = True,
+        clock: Clock | None = None,
+    ) -> None:
+        try:
+            import asyncpg
+        except ImportError as exc:
+            raise MissingExtraError("asyncpg", "asyncpg") from exc
+        if (dsn is None) == (pool is None):
+            raise ConfigError("give exactly one of dsn or pool", field="dsn")
+        if dsn is not None and not isinstance(dsn, str):
+            raise ConfigError("dsn must be a str", field="dsn")
+        sql = POSTGRES.statements(table)
+        if isinstance(ttl_s, bool) or not (
+            isinstance(ttl_s, int | float) and math.isfinite(ttl_s) and ttl_s > 0
+        ):
+            raise ConfigError(f"ttl_s must be > 0, got {ttl_s!r}", field="ttl_s")
+        if target not in _TARGETS:
+            raise ConfigError(
+                f"target must be one of {_TARGETS}, got {target!r}", field="target"
+            )
+        if not isinstance(namespace, str):
+            raise ConfigError("namespace must be a str", field="namespace")
+        if owner is not None and (not isinstance(owner, str) or not owner):
+            raise ConfigError("owner must be a non-empty str", field="owner")
+        self._sql = _Statements(
+            **{
+                f.name: to_dollar_params(getattr(sql, f.name))
+                for f in dataclasses.fields(sql)
+            }
+        )
+        self._connect = cast(
+            "Callable[[str], Awaitable[AsyncpgConnection]]", asyncpg.connect
+        )
+        self.dsn = dsn
+        self.pool = pool
+        self.table = table
+        self.namespace = namespace
+        self.ttl_s = float(ttl_s)
+        self.target: SlotTarget = target
+        self.owner = owner
+        self._clock: Clock = clock if clock is not None else SystemClock()
+        self._need_table = create_table
+
+    def __repr__(self) -> str:
+        return (
+            f"AsyncPostgresProvider(table={self.table!r}, "
+            f"namespace={self.namespace!r}, ttl_s={self.ttl_s}, "
+            f"target={self.target!r})"
+        )
+
+    # -- public API -----------------------------------------------------------
+
+    async def acquire(self, config: SnowflakeConfig) -> Lease:
+        """Claim the lowest free slot.
+
+        Args:
+            config: The generator's config; it sets the number of slots.
+
+        Returns:
+            A lease whose ``last_timestamp_ms`` is the largest timestamp ever
+            stored for the slot (None if never used).
+
+        Raises:
+            NoWorkerIdAvailableError: Every slot is held.
+            ProviderError: The database failed.
+        """
+        capacity = slot_capacity(config, self.target)
+        owner = self.owner if self.owner is not None else _default_owner()
+        ns = self.namespace
+        for _ in range(_ACQUIRE_ROUNDS):
+            rows = await self._run(
+                lambda c: c.fetch(self._sql.select_slots, ns, capacity)
+            )
+            slots = [(int(cast("int", r[0])), bool(r[1])) for r in rows]
+            used = {slot for slot, _ in slots}
+            free = [slot for slot, is_free in slots if is_free]
+            if not free and len(used) >= capacity:
+                break
+            for slot in free:
+                before = self._clock.monotonic()
+                won, last_ts = await self._run(self._take_over(owner, slot))
+                if won:
+                    return self._lease(config, slot, owner, before, last_ts)
+            for slot in (s for s in range(capacity) if s not in used):
+                before = self._clock.monotonic()
+                args = (ns, slot, owner, self.ttl_s)
+                status = await self._run(self._execute(self._sql.insert, args))
+                if _rowcount(status) == 1:
+                    return self._lease(config, slot, owner, before, None)
+        raise NoWorkerIdAvailableError(
+            f"all {capacity} slots of namespace {ns!r} in table {self.table!r} are held"
+        )
+
+    async def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:
+        """Extend ``lease`` by ``ttl_s`` and store ``max(stored, last)``.
+
+        Args:
+            lease: A lease from this provider.
+            last_timestamp_ms: Largest Unix ms issued under the lease.
+
+        Returns:
+            The lease with a new ``expires_at``.
+
+        Raises:
+            LeaseLostError: The row is owned by someone else (or released).
+            ProviderError: The database failed.
+        """
+        token = self._token(lease)
+        ts = int(last_timestamp_ms)
+        args = (self.ttl_s, ts, ts, token.namespace, token.slot, token.owner)
+        before = self._clock.monotonic()
+        status = await self._run(self._execute(self._sql.renew, args))
+        if _rowcount(status) != 1:
+            raise LeaseLostError(
+                f"slot {token.slot} of namespace {token.namespace!r} is no longer "
+                f"owned by {token.owner!r}"
+            )
+        return dataclasses.replace(
+            lease, expires_at=before + self.ttl_s, ttl_s=self.ttl_s
+        )
+
+    async def release(self, lease: Lease, last_timestamp_ms: int) -> None:
+        """Free the slot if this lease still owns it; store ``max(stored, last)``.
+
+        Idempotent: releasing a lost or already released lease does nothing.
+
+        Args:
+            lease: A lease from this provider.
+            last_timestamp_ms: Largest Unix ms issued under the lease.
+
+        Raises:
+            ProviderError: The database failed.
+        """
+        token = self._token(lease)
+        ts = int(last_timestamp_ms)
+        args = (ts, ts, token.namespace, token.slot, token.owner)
+        await self._run(self._execute(self._sql.release, args))
+
+    # -- internals ------------------------------------------------------------
+
+    def _lease(
+        self,
+        config: SnowflakeConfig,
+        slot: int,
+        owner: str,
+        before: float,
+        last_ts: int | None,
+    ) -> Lease:
+        node_id, worker_id = split_slot(slot, config, self.target)
+        return Lease(
+            node_id=node_id,
+            worker_id=worker_id,
+            expires_at=before + self.ttl_s,
+            ttl_s=self.ttl_s,
+            last_timestamp_ms=last_ts,
+            token=_SqlToken(self.namespace, slot, owner),
+        )
+
+    @staticmethod
+    def _token(lease: Lease) -> _SqlToken:
+        token = lease.token
+        if not isinstance(token, _SqlToken):
+            raise TypeError(
+                f"lease {lease!r} was not issued by a Postgres lease provider"
+            )
+        return token
+
+    @staticmethod
+    def _execute(
+        sql: str, args: Sequence[object]
+    ) -> Callable[[AsyncpgConnection], Awaitable[str]]:
+        async def op(conn: AsyncpgConnection) -> str:
+            return await conn.execute(sql, *args)
+
+        return op
+
+    def _take_over(
+        self, owner: str, slot: int
+    ) -> Callable[[AsyncpgConnection], Awaitable[tuple[bool, int | None]]]:
+        ns = self.namespace
+        ttl_s = self.ttl_s
+        sql = self._sql
+
+        async def op(conn: AsyncpgConnection) -> tuple[bool, int | None]:
+            status = await conn.execute(sql.take_over, owner, ttl_s, ns, slot)
+            if _rowcount(status) != 1:
+                return False, None
+            # The UPDATE holds the row lock until commit.
+            row = await conn.fetchrow(sql.read_last_ts, ns, slot, owner)
+            value = None if row is None else row[0]
+            return True, None if value is None else int(cast("int", value))
+
+        return op
+
+    async def _ensure_table(self) -> None:
+        if not self._need_table:
+            return
+        op = self._execute(self._sql.create_table, ())
+        try:
+            await self._transaction(op)
+        except ProviderError:
+            # Concurrent CREATE TABLE IF NOT EXISTS can race on Postgres (a
+            # unique violation on pg_type); the table exists after one retry.
+            await self._transaction(op)
+        self._need_table = False
+
+    async def _run(self, op: Callable[[AsyncpgConnection], Awaitable[_T]]) -> _T:
+        await self._ensure_table()
+        return await self._transaction(op)
+
+    async def _transaction(
+        self, op: Callable[[AsyncpgConnection], Awaitable[_T]]
+    ) -> _T:
+        """Run ``op`` in one transaction; driver errors become ``ProviderError``."""
+        try:
+            if self.pool is not None:
+                async with self.pool.acquire() as conn, conn.transaction():
+                    return await op(conn)
+            return await self._on_own_connection(op)
+        except SnowflakeError:
+            raise
+        except Exception as exc:
+            raise ProviderError(f"postgres (asyncpg): {exc}") from exc
+
+    async def _on_own_connection(
+        self, op: Callable[[AsyncpgConnection], Awaitable[_T]]
+    ) -> _T:
+        assert self.dsn is not None
+        conn = await self._connect(self.dsn)
+        try:
+            async with conn.transaction():
+                result = await op(conn)
+        except BaseException:
+            # Failed or cancelled: drop the connection without awaiting.
+            conn.terminate()
+            raise
+        try:
+            await conn.close()
+        except Exception:
+            # The transaction is committed; a failed close must not turn the
+            # result into an error (an acquired slot would stay held).
+            conn.terminate()
+        except BaseException:
+            conn.terminate()
+            raise
+        return result

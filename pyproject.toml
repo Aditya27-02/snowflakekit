@@ -53,6 +53,8 @@ dev = [
     "ruff>=0.8",
     "fakeredis[lua]>=2.26",
     "pre-commit>=4",
+    "fastapi>=0.168.1",
+    "httpx2>=2.18.1",
 ]
 
 [project.urls]
@@ -99,8 +101,17 @@ convention = "google"
 [tool.mypy]
 python_version = "3.11"
 strict = true
-files = ["snowflakekit"]
+files = ["snowflakekit", "examples"]
 
 [[tool.mypy.overrides]]
 module = ["kazoo.*", "etcd3gw.*", "pymysql.*", "asyncpg.*", "django.*", "tortoise.*"]
 ignore_missing_imports = true
+
+[tool.coverage.run]
+branch = true
+source = ["snowflakekit"]
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
+exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError", "\\.\\.\\."]

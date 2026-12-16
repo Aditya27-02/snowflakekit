@@ -6,7 +6,7 @@ import time
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal, get_args
 
 from ..errors import ConfigError, SnowflakeLayoutWarning
@@ -197,8 +197,14 @@ class SnowflakeConfig:
 
     @property
     def end_of_life(self) -> datetime:
-        """When the time bits run out (UTC)."""
-        return datetime.fromtimestamp(0, UTC) + timedelta(milliseconds=self._end_ms())
+        """When the time bits run out (UTC).
+
+        Clamped to ``datetime.max`` (year 9999) for layouts that outlive it,
+        as in :meth:`describe`.
+        """
+        from .report import _ms_to_dt
+
+        return _ms_to_dt(self._end_ms())
 
     def describe(self, *, now_ms: int | None = None) -> LayoutReport:
         """Return a :class:`LayoutReport` for this config.
