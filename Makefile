@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help install hooks test bench test-integration lint sprint services-up services-down build check clean release
+.PHONY: help install hooks test bench test-integration lint sprint services-up services-down build check clean release docs-dev docs-build
 
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
 COMPOSE := docker compose -f compose.test.yml
@@ -57,3 +57,9 @@ release: ## Run tests, then tag and push v<version> (no upload; the tag triggers
 	$(MAKE) test
 	git tag -a "v$(VERSION)" -m "v$(VERSION)"
 	git push origin "v$(VERSION)"
+
+docs-dev: ## Run the documentation site dev server (website/)
+	cd website && npm run dev
+
+docs-build: ## Build the documentation site (website/)
+	cd website && npm ci && npm run build

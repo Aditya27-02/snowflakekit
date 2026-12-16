@@ -1,0 +1,58 @@
+import { defineConfig } from 'astro/config';
+import starlight from '@astrojs/starlight';
+import starlightLinksValidator from 'starlight-links-validator';
+import { remarkDocsLinks } from './src/plugins/remark-docs-links.mjs';
+
+const site = 'https://iamsdt.github.io';
+const base = '/snowflakekit';
+
+export default defineConfig({
+  site,
+  base,
+  markdown: { remarkPlugins: [[remarkDocsLinks, { base }]] },
+  integrations: [
+    starlight({
+      title: 'snowflakekit',
+      description:
+        'Configurable Snowflake IDs for Python with worker-ID leases, self-fencing, clock and fork safety.',
+      logo: { src: './src/assets/logo.svg', alt: 'snowflakekit' },
+      favicon: '/favicon.svg',
+      social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/Iamsdt/snowflakekit' }],
+      customCss: ['./src/styles/theme.css'],
+      components: { Footer: './src/components/Footer.astro' },
+      plugins: [starlightLinksValidator({ errorOnRelativeLinks: false })],
+      sidebar: [
+        {
+          label: 'Getting started',
+          items: [
+            { label: 'Overview', link: '/docs/' },
+            { label: 'Choosing an ID', link: '/docs/choosing-an-id/' },
+          ],
+        },
+        {
+          label: 'Guides',
+          items: [
+            { label: 'Layouts and presets', link: '/docs/layouts/' },
+            { label: 'Encodings', link: '/docs/encodings/' },
+            { label: 'Worker IDs', link: '/docs/worker-ids/' },
+            { label: 'Clock, fork and fencing', link: '/docs/clock-fork-fencing/' },
+            { label: 'Integrations', link: '/docs/integrations/' },
+            { label: 'Dependency injection', link: '/docs/dependency-injection/' },
+          ],
+        },
+        {
+          label: 'Project',
+          items: [
+            { label: 'Benchmarks', link: '/docs/benchmarks/' },
+            { label: 'Migration', link: '/docs/migration/' },
+            {
+              label: 'Changelog',
+              link: 'https://github.com/Iamsdt/snowflakekit/blob/main/CHANGELOG.md',
+              attrs: { target: '_blank' },
+            },
+          ],
+        },
+      ],
+    }),
+  ],
+});

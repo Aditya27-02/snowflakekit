@@ -1,0 +1,22 @@
+---
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+<section class="sk-hero">
+  <div>
+    <h1>Snowflake IDs for Python, <em>fenced</em> not guessed.</h1>
+    <p class="lead">
+      Configurable Snowflake IDs with worker-ID leases, self-fencing, and clock and fork safety.
+      Sortable 64-bit integers that many processes generate without talking to each other.
+    </p>
+    <div class="sk-cta">
+      <a class="sk-btn primary" href={`${base}/docs/`}>Read the docs</a>
+      <a class="sk-btn ghost" href="https://github.com/Iamsdt/snowflakekit">GitHub</a>
+    </div>
+  </div>
+  <div>
+    <div class="sk-bits" role="img" aria-label="Default layout: 41 bits time, 5 node, 5 worker, 12 sequence">
+      <span>time 41</span><span>n5</span><span>w5</span><span>seq 12</span>
+    </div>
+    <div class="sk-caption">default layout: 41 time / 5 node / 5 worker / 12 sequence, 1 ms units</div>
+  </div>
+</section>

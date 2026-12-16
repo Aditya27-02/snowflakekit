@@ -1,0 +1,14 @@
+---
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+<section class="sk-section">
+  <h2>Benchmarks, honestly</h2>
+  <div class="sk-bench">
+    <p>
+      snowflakekit is pure Python and is not the fastest generator available. What you pay for is
+      worker-ID registration, fencing and layout checks. The benchmarks page compares it with
+      other ID generators, with the machine and Python version for every run.
+    </p>
+    <a href={`${base}/docs/benchmarks/`}>See the benchmarks</a>
+  </div>
+</section>

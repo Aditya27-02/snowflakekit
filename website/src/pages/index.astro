@@ -1,0 +1,22 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
+import Hero from '../components/Hero.astro';
+import Install from '../components/Install.astro';
+import Features from '../components/Features.astro';
+import BenchTeaser from '../components/BenchTeaser.astro';
+---
+<StarlightPage
+  frontmatter={{
+    title: 'Distributed Snowflake IDs for Python',
+    description: 'Configurable Snowflake IDs for Python with worker-ID leases, self-fencing, clock and fork safety.',
+    template: 'splash',
+    pagefind: true,
+  }}
+>
+  <div class="sk-wrap">
+    <Hero />
+    <Install />
+    <Features />
+    <BenchTeaser />
+  </div>
+</StarlightPage>
