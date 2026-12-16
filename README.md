@@ -96,7 +96,7 @@ generator = SnowflakeGenerator(config=config)
 
 #### Example 2: 32-bit ID
 
-- **Time Bits (21 bits):** Encodes the timestamp relative to the epoch, allowing up to ~2 minutes of milliseconds.
+- **Time Bits (21 bits):** Encodes the timestamp relative to the epoch, allowing up to 2^21 ms (~35 minutes) after the epoch. `generate()` raises `OverflowError` once the time bits are exhausted, so pick an epoch/time bits accordingly.
 - **Node Bits (1 bit):** Allows for 2 unique nodes.
 - **Worker Bits (6 bits):** Allows for up to 64 unique workers per node.
 - **Sequence Bits (4 bits):** Automatically calculated to allow up to 16 IDs to be generated per worker, per millisecond.

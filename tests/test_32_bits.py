@@ -1,14 +1,18 @@
 import asyncio
+import time
 from typing import Any
 
 import pytest
 
 from snowflakekit import SnowflakeGenerator, SnowflakeConfig
 
+# Recent epoch so the 21 time bits (~35 min) are not exhausted
+RECENT_EPOCH = int(time.time() * 1000) - 1000
+
 # Define 32-bit configuration for testing
 TEST_CONFIG_32BIT = SnowflakeConfig(
     total_bits=32,
-    epoch=1288834974657,
+    epoch=RECENT_EPOCH,
     time_bits=21,  # Adjusted for 32-bit
     node_bits=1,
     worker_bits=6,
@@ -18,7 +22,7 @@ TEST_CONFIG_32BIT = SnowflakeConfig(
 
 TEST_CONFIG_32BIT2 = SnowflakeConfig(
     total_bits=32,
-    epoch=1288834974657,
+    epoch=RECENT_EPOCH,
     time_bits=21,  # Adjusted for 32-bit
     node_bits=1,
     worker_bits=6,

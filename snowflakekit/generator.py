@@ -81,9 +81,20 @@ class SnowflakeGenerator:
             else:
                 self.sequence = 0
 
-            self.last_timestamp = timestamp
             time_since_epoch = timestamp - self.config.epoch
-            time_shift = time_since_epoch & ((1 << self.config.time_bits) - 1)
+            if time_since_epoch < 0:
+                raise ValueError(
+                    "Current time is before the configured epoch; "
+                    "use an epoch in the past."
+                )
+            if time_since_epoch >= 1 << self.config.time_bits:
+                raise OverflowError(
+                    f"Time bits exhausted: {self.config.time_bits} bits cannot "
+                    "represent the time elapsed since the configured epoch. "
+                    "Use a more recent epoch or more time bits."
+                )
+            self.last_timestamp = timestamp
+            time_shift = time_since_epoch
 
             # Calculate the final Snowflake ID
             time_part = time_shift << (

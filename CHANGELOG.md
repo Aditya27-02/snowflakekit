@@ -10,6 +10,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - `LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md` and this changelog.
 - `Makefile` for development and releases.
 
+### Fixed
+- `generate()` no longer wraps the time field silently: it raises `OverflowError` when the time bits are exhausted and `ValueError` when the epoch is in the future.
+
 ### Removed
 - Legacy `setup.py` and `setup.config`; `pyproject.toml` is the only build config.
 
