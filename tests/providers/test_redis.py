@@ -407,7 +407,7 @@ def _count_calls(provider: RedisProvider | AsyncRedisProvider) -> list[int]:
 
 
 def test_nearly_full_sonyflake_table_finds_free_slot(
-    client: redis.Redis, fake_clock: FakeClock
+    client: redis.Redis, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from snowflakekit.presets import sonyflake
     from snowflakekit.providers import redis as redis_mod
@@ -417,6 +417,9 @@ def test_nearly_full_sonyflake_table_finds_free_slot(
     assert capacity == 2**16
     free = 40_000
     _fill_but(client, capacity, free)
+    # Start the walk just past the free slot, so it must wrap the whole table.
+    # A random start next to it would find it in one call and flake the test.
+    monkeypatch.setattr(redis_mod.random, "randrange", lambda _n: free + 1)
     provider = RedisProvider(client, clock=fake_clock)
     calls = _count_calls(provider)
     lease = provider.acquire(config)
