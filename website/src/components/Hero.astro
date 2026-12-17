@@ -3,14 +3,16 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 ---
 <section class="sk-hero">
   <div>
-    <h1>Snowflake IDs for Python, <em>fenced</em> not guessed.</h1>
+    <p class="sk-eyebrow">Python 3.11+ · typed · Apache-2.0</p>
+    <h1>Snowflake IDs that stay unique when your fleet <em>scales</em>.</h1>
     <p class="lead">
-      Configurable Snowflake IDs with worker-ID leases, self-fencing, and clock and fork safety.
-      Sortable 64-bit integers that many processes generate without talking to each other.
+      Thread-safe, async-ready and fork-safe. Worker IDs are leased and fenced, not guessed.
+      The modern alternative to <code>snowflake-id</code>, with an option to keep its exact bit layout.
     </p>
     <div class="sk-cta">
       <a class="sk-btn primary" href={`${base}/docs/`}>Read the docs</a>
-      <a class="sk-btn ghost" href="https://github.com/Iamsdt/snowflakekit">GitHub</a>
+      <a class="sk-btn ghost" href={`${base}/docs/snowflakekit-vs-snowflake-id/`}>Coming from snowflake-id?</a>
+      <a class="sk-btn plain" href="https://github.com/Iamsdt/snowflakekit">GitHub</a>
     </div>
   </div>
   <div>
@@ -18,5 +20,11 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
       <span>time 41</span><span>n5</span><span>w5</span><span>seq 12</span>
     </div>
     <div class="sk-caption">default layout: 41 time / 5 node / 5 worker / 12 sequence, 1 ms units</div>
+    <pre class="sk-code sk-mini"><span class="c"># pip install snowflakekit</span>
+from snowflakekit import SnowflakeGenerator
+
+gen = SnowflakeGenerator()
+gen.next_id()          <span class="c"># sync</span>
+await gen.anext_id()   <span class="c"># async, same lock</span></pre>
   </div>
 </section>

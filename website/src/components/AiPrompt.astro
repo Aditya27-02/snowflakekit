@@ -1,0 +1,88 @@
+---
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+<section class="sk-ai" aria-labelledby="sk-ai-title">
+  <div class="sk-ai-copy">
+    <p class="sk-eyebrow">Building with AI</p>
+    <h2 id="sk-ai-title">Teach your coding agent snowflakekit in one paste.</h2>
+    <p>
+      One prompt covers install, sync and async generation, layouts, worker-ID providers,
+      integrations and the mistakes that cause duplicate IDs. Works in Claude Code, Cursor,
+      Copilot, Codex, Gemini CLI or any agent.
+    </p>
+    <div class="sk-ai-actions">
+      <button type="button" class="sk-btn primary sk-copy" data-prompt-url={`${base}/prompts.md`}>
+        <svg class="sk-i sk-i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
+        <svg class="sk-i sk-i-ok" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>
+        <span class="sk-copy-label">Copy the prompt</span>
+      </button>
+      <a class="sk-link" href={`${base}/prompts.md`}>Read it first</a>
+    </div>
+    <p class="sk-ai-status" role="status" aria-live="polite" data-status></p>
+  </div>
+  <div class="sk-ai-files">
+    <p class="sk-eyebrow">Machine-readable files</p>
+    <ul>
+      <li><a href={`${base}/llms.txt`}><code>llms.txt</code><span>index of the docs for LLMs</span></a></li>
+      <li><a href={`${base}/llms-full.txt`}><code>llms-full.txt</code><span>all docs in one markdown file</span></a></li>
+      <li><a href={`${base}/skills.md`}><code>skills.md</code><span>agent skill file (SKILL.md format)</span></a></li>
+      <li><a href={`${base}/prompts.md`}><code>prompts.md</code><span>the prompt, as plain text</span></a></li>
+    </ul>
+  </div>
+</section>
+
+<script>
+  const btn = document.querySelector<HTMLButtonElement>('.sk-copy');
+  const status = document.querySelector<HTMLElement>('[data-status]');
+  const label = btn?.querySelector<HTMLElement>('.sk-copy-label');
+  let timer: number | undefined;
+
+  function legacyCopy(text: string): boolean {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    ta.remove();
+    return ok;
+  }
+
+  async function copyText(text: string): Promise<boolean> {
+    if (navigator.clipboard && window.isSecureContext) {
+      try { await navigator.clipboard.writeText(text); return true; } catch { /* fall through */ }
+    }
+    return legacyCopy(text);
+  }
+
+  function show(state: 'idle' | 'busy' | 'done' | 'fail', message = '') {
+    if (!btn || !label || !status) return;
+    btn.dataset.state = state;
+    btn.disabled = state === 'busy';
+    label.textContent = { idle: 'Copy the prompt', busy: 'Copying...', done: 'Copied', fail: 'Copy failed' }[state];
+    status.textContent = message;
+    window.clearTimeout(timer);
+    if (state === 'done' || state === 'fail') {
+      timer = window.setTimeout(() => show('idle'), state === 'done' ? 2500 : 6000);
+    }
+  }
+
+  btn?.addEventListener('click', async () => {
+    const url = btn.dataset.promptUrl!;
+    show('busy');
+    try {
+      const res = await fetch(url, { cache: 'no-cache' });
+      if (!res.ok) throw new Error(String(res.status));
+      const text = await res.text();
+      if (await copyText(text)) {
+        show('done', 'Prompt copied. Paste it into your AI coding agent.');
+      } else {
+        throw new Error('clipboard');
+      }
+    } catch {
+      show('fail', 'Could not copy automatically. Open the prompt, select all, and copy it by hand.');
+    }
+  });
+</script>

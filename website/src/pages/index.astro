@@ -1,21 +1,25 @@
 ---
 import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
 import Hero from '../components/Hero.astro';
+import AiPrompt from "../components/AiPrompt.astro";
+import Migrate from "../components/Migrate.astro";
 import Install from '../components/Install.astro';
 import Features from '../components/Features.astro';
 import BenchTeaser from '../components/BenchTeaser.astro';
 ---
 <StarlightPage
   frontmatter={{
-    title: 'Distributed Snowflake IDs for Python',
-    description: 'Configurable Snowflake IDs for Python with worker-ID leases, self-fencing, clock and fork safety.',
+    title: 'snowflakekit: Snowflake IDs for Python',
+    description: 'A thread-safe, async-ready, fork-safe alternative to snowflake-id. Worker-ID leases with self-fencing, configurable layouts, encodings and framework integrations.',
     template: 'splash',
     pagefind: true,
   }}
 >
   <div class="sk-wrap">
     <Hero />
+    <AiPrompt />
     <Install />
+    <Migrate />
     <Features />
     <BenchTeaser />
   </div>

@@ -17,6 +17,15 @@ export default defineConfig({
         'Configurable Snowflake IDs for Python with worker-ID leases, self-fencing, clock and fork safety.',
       logo: { src: './src/assets/logo.svg', alt: 'snowflakekit' },
       favicon: '/favicon.svg',
+      head: [
+        { tag: 'meta', attrs: { property: 'og:image', content: `${site}${base}/og.png` } },
+        { tag: 'meta', attrs: { property: 'og:image:width', content: '1200' } },
+        { tag: 'meta', attrs: { property: 'og:image:height', content: '630' } },
+        { tag: 'meta', attrs: { property: 'og:image:alt', content: 'snowflakekit: Snowflake IDs for Python' } },
+        { tag: 'meta', attrs: { name: 'twitter:image', content: `${site}${base}/og.png` } },
+        { tag: 'meta', attrs: { name: 'twitter:card', content: 'summary_large_image' } },
+        { tag: 'link', attrs: { rel: 'alternate', type: 'text/plain', href: `${base}/llms.txt`, title: 'llms.txt' } },
+      ],
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/Iamsdt/snowflakekit' }],
       customCss: ['./src/styles/theme.css'],
       components: { Footer: './src/components/Footer.astro' },
@@ -26,6 +35,7 @@ export default defineConfig({
           label: 'Getting started',
           items: [
             { label: 'Overview', link: '/docs/' },
+            { label: 'Coming from snowflake-id?', link: '/docs/snowflakekit-vs-snowflake-id/' },
             { label: 'Choosing an ID', link: '/docs/choosing-an-id/' },
           ],
         },

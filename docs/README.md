@@ -26,6 +26,7 @@ print(gen.next_id())  # e.g. 310931223683792896
 | [Clocks, forks and fencing](clock-fork-fencing.md) | understand what protects uniqueness when clocks or processes misbehave |
 | [Integrations](integrations.md) | use IDs with FastAPI, SQLAlchemy, Django, Tortoise ORM and pydantic |
 | [Dependency injection](dependency-injection.md) | inject IDs through a DI container |
+| [snowflakekit vs snowflake-id](snowflakekit-vs-snowflake-id.md) | compare it with the `snowflake-id` package and migrate from it |
 | [Migrating from 0.1.x](migration.md) | upgrade an existing project |
 
 ## The short version
