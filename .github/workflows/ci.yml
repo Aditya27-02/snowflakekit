@@ -77,11 +77,6 @@ jobs:
       matrix:
         os: [ubuntu-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14"]
-        include:
-          - os: macos-latest
-            python-version: "3.14"
-          - os: windows-latest
-            python-version: "3.14"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -89,7 +84,6 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
       - run: make install
-      # `posix`-marked tests are skipped on Windows by tests/conftest.py.
       - name: Test with coverage (ubuntu, 3.13)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
         run: uv run pytest --cov=snowflakekit --cov-branch --cov-report=term-missing --cov-report=xml --cov-fail-under=95

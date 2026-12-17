@@ -1,0 +1,70 @@
+name: Bug report
+description: Something in snowflakekit does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Security problems go to the
+        [advisory form](https://github.com/Iamsdt/snowflakekit/security/advisories/new), not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: The smallest snippet that shows the problem, with the `SnowflakeConfig` or preset you used.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: traceback
+    attributes:
+      label: Traceback or output
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: snowflakekit version
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python version and OS
+      placeholder: "3.12, Ubuntu 24.04"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Core generator / config / layout
+        - Worker-ID provider (Redis, SQL, ZooKeeper, etcd, k8s, ...)
+        - Integration (Django, SQLAlchemy, Tortoise, Pydantic)
+        - Encoding / parsing
+        - CLI
+        - Docs
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: backend
+    attributes:
+      label: Backend and client version (if a provider or integration is involved)
+      placeholder: "redis-py 5.2, Redis 7.4"
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I can reproduce this on the latest release.
