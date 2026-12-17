@@ -31,6 +31,8 @@ The default layout is now Twitter-style 41/5/5/12 bits, signed, with the same ep
 - `bits32` is now 31 bits (21 time in 1 s units, 2 worker, 8 sequence) so every ID fits a signed 32-bit `INT` (at most `2**31 - 1`). Before, IDs set bit 32 about 12 days after the epoch and overflowed an `INT` column. Lifetime (about 24 days) and 256 IDs/s per generator are unchanged; the worker ID range drops from 0..7 to 0..3.
 - New `SnowflakeConfig.max_bits` (also `from_layout`, `from_env`/`SNOWFLAKEKIT_MAX_BITS`, `from_mapping` and `Settings`): a layout wider than `max_bits` raises `ConfigError`. `bits32` sets it to 31.
 - `describe()` reports `fits int32 (signed)` and `int32 safe until` (`LayoutReport.fits_int32_signed`, `int32_safe_until`).
+- Faster generation, same guarantees: `next_id()` and `anext_id()` take a lock-protected fast path in the common case (about 1.2 µs to about 0.5 µs per ID on CPython 3.13). `next_ids()`/`anext_ids()` build each run with `range()` after one checked step (13 ns per ID with an 18-bit sequence). `next_ids(1)` uses the single-ID path, and a used-up sequence waits only until the next time unit starts. Patching `time.time_ns` or a clock's `now_ms` after the generator is built still takes effect.
+- Fencing: the lease check and the ID's timestamp now use the same clock reading (`LeaseManager.peek_at(now_ms)`), so a pause between the two can no longer issue an ID stamped after the lease's fence. Custom lease holders that expire should implement `peek_at`.
 - License changed from MIT to Apache-2.0; 0.1.x releases remain MIT.
 - Default layout is Twitter-style 41/5/5/12, signed, with the same epoch value; Python >=3.11; env prefix `SNOWFLAKEKIT_`.
 - `generate()` is replaced by `next_id()` / `anext_id()`.
