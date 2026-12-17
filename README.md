@@ -3,6 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/snowflakekit.svg)](https://pypi.org/project/snowflakekit/)
 [![Python](https://img.shields.io/pypi/pyversions/snowflakekit.svg)](https://pypi.org/project/snowflakekit/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CodSpeed Badge](https://img.shields.io/endpoint?url=https://app.codspeed.io/badge.json)](https://app.codspeed.io/Iamsdt/snowflakekit?utm_source=badge)
 
 Snowflake IDs for Python: sortable 64-bit integers that many processes can generate without talking to each other, with worker IDs that are registered and fenced, not guessed.
 
