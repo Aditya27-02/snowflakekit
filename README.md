@@ -15,7 +15,7 @@ pip install snowflakekit
 ```python
 from snowflakekit import SnowflakeGenerator
 
-gen = SnowflakeGenerator()
+gen = SnowflakeGenerator(worker_ids=0)
 new_id = gen.next_id()
 print(new_id, gen.parse(new_id).datetime)
 ```
@@ -29,7 +29,7 @@ from snowflakekit import SnowflakeGenerator
 
 
 async def main() -> None:
-    gen = SnowflakeGenerator()
+    gen = SnowflakeGenerator(worker_ids=0)
     ids = await gen.anext_ids(3)
     assert ids == sorted(ids)
     print(ids)
@@ -178,7 +178,7 @@ print(config.worker_id)
 ```python
 from snowflakekit import SnowflakeGenerator, encoding
 
-gen = SnowflakeGenerator()
+gen = SnowflakeGenerator(worker_ids=0)
 new_id = gen.next_id()
 text = encoding.BASE62.encode(new_id)
 assert encoding.BASE62.decode(text) == new_id

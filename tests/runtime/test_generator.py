@@ -29,6 +29,11 @@ from snowflakekit.providers.base import Lease
 from snowflakekit.runtime.clock import SystemClock
 from snowflakekit.testing import FakeClock, MemoryRegistry
 
+# These tests exercise the generator, not worker-ID policy.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:no worker ID was set:snowflakekit.errors.InsecureWorkerIdWarning"
+)
+
 T0 = 1_767_225_600_000  # FakeClock default, 2026-01-01 UTC
 REAL_NOW_MS = time.time_ns() // 1_000_000
 

@@ -32,7 +32,7 @@ does not collide with other plain `int` values:
 ```python
 from snowflakekit import SnowflakeGenerator, SnowflakeID
 
-generator = SnowflakeGenerator()
+generator = SnowflakeGenerator(worker_ids=0)
 order_id: SnowflakeID = generator.next_id()
 ```
 
@@ -66,7 +66,7 @@ LEGACY = SnowflakeConfig(
     signed=False,
 )
 
-generator = SnowflakeGenerator(LEGACY)
+generator = SnowflakeGenerator(LEGACY, worker_ids=0)
 new_id = generator.next_id()
 print(parse(new_id, config=LEGACY))
 ```
@@ -86,7 +86,7 @@ from snowflakekit import SnowflakeGenerator
 
 
 async def main() -> None:
-    generator = SnowflakeGenerator()
+    generator = SnowflakeGenerator(worker_ids=0)
     snowflake_id = await generator.anext_id()  # was: await generator.generate()
     print(snowflake_id)
 
@@ -102,7 +102,7 @@ Decoding. The layout cannot be detected from an integer, so say which one:
 from snowflakekit import SnowflakeConfig, SnowflakeGenerator, parse
 
 config = SnowflakeConfig()
-snowflake_id = SnowflakeGenerator(config).next_id()
+snowflake_id = SnowflakeGenerator(config, worker_ids=0).next_id()
 
 info = parse(snowflake_id, config=config)  # was: generator.extract_snowflake_info(id)
 print(info.datetime, info.timestamp_ms, info.worker_id, info.sequence)

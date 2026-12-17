@@ -3,6 +3,7 @@
 Run with ``uvicorn examples.fastapi_app:app`` (needs ``fastapi`` and ``uvicorn``).
 """
 
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -22,7 +23,11 @@ class Item(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Create the generator at startup and close it at shutdown."""
-    app.state.generator = SnowflakeGenerator(SnowflakeConfig.from_env())
+    # Every process needs its own worker ID: set WORKER_ID per process, or
+    # pass a lease provider (see docs/worker-ids.md).
+    app.state.generator = SnowflakeGenerator(
+        SnowflakeConfig.from_env(), worker_ids=int(os.environ.get("WORKER_ID", "0"))
+    )
     try:
         yield
     finally:

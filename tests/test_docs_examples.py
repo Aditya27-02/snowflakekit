@@ -71,7 +71,14 @@ BLOCKS = _collect()
 @pytest.mark.parametrize("block", BLOCKS, ids=[b.id for b in BLOCKS])
 def test_python_block_runs(block: Block, tmp_path: Path) -> None:
     result = subprocess.run(
-        [sys.executable, "-c", block.code],
+        [
+            sys.executable,
+            "-W",
+            # A snippet must pass an explicit worker ID (or show the warning).
+            "error:no worker ID was set:UserWarning",
+            "-c",
+            block.code,
+        ],
         cwd=tmp_path,
         capture_output=True,
         text=True,

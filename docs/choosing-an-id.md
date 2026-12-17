@@ -76,7 +76,7 @@ import uuid
 
 from snowflakekit import SnowflakeGenerator, encoding
 
-gen = SnowflakeGenerator()
+gen = SnowflakeGenerator(worker_ids=0)
 snowflake_id = gen.next_id()
 
 print(snowflake_id.bit_length(), "bits")

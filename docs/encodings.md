@@ -23,7 +23,7 @@ Each codec is an object: `BASE62`, `BASE58`, `BASE36`, `BASE32`, `HEX`, `DECIMAL
 ```python
 from snowflakekit import SnowflakeGenerator, encoding
 
-gen = SnowflakeGenerator()
+gen = SnowflakeGenerator(worker_ids=0)
 snowflake_id = gen.next_id()
 
 text = encoding.BASE62.encode(snowflake_id)

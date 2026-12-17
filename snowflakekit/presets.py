@@ -7,6 +7,7 @@ from typing import Literal
 
 from .core.config import (
     DEFAULT_EPOCH_MS,
+    DEFAULT_ID,
     DISCORD_EPOCH_MS,
     INSTAGRAM_EPOCH_MS,
     MASTODON_EPOCH_MS,
@@ -97,8 +98,8 @@ def _build(
 def twitter(
     *,
     epoch_ms: int = TWITTER_EPOCH_MS,
-    node_id: int = 0,
-    worker_id: int = 0,
+    node_id: int = DEFAULT_ID,
+    worker_id: int = DEFAULT_ID,
     clock_backwards: ClockPolicy = "wait",
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
@@ -139,8 +140,8 @@ def twitter(
 def sonyflake(
     *,
     epoch_ms: int = SONYFLAKE_EPOCH_MS,
-    node_id: int = 0,
-    worker_id: int = 0,
+    node_id: int = DEFAULT_ID,
+    worker_id: int = DEFAULT_ID,
     clock_backwards: ClockPolicy = "wait",
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
@@ -184,8 +185,8 @@ def sonyflake(
 def discord(
     *,
     epoch_ms: int = DISCORD_EPOCH_MS,
-    node_id: int = 0,
-    worker_id: int = 0,
+    node_id: int = DEFAULT_ID,
+    worker_id: int = DEFAULT_ID,
     clock_backwards: ClockPolicy = "wait",
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
@@ -227,8 +228,8 @@ def discord(
 def instagram(
     *,
     epoch_ms: int = INSTAGRAM_EPOCH_MS,
-    node_id: int = 0,
-    worker_id: int = 0,
+    node_id: int = DEFAULT_ID,
+    worker_id: int = DEFAULT_ID,
     clock_backwards: ClockPolicy = "wait",
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
@@ -272,8 +273,8 @@ def instagram(
 def mastodon(
     *,
     epoch_ms: int = MASTODON_EPOCH_MS,
-    node_id: int = 0,
-    worker_id: int = 0,
+    node_id: int = DEFAULT_ID,
+    worker_id: int = DEFAULT_ID,
     clock_backwards: ClockPolicy = "wait",
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
@@ -314,8 +315,8 @@ def mastodon(
 def js_safe(
     *,
     epoch_ms: int = DEFAULT_EPOCH_MS,
-    node_id: int = 0,
-    worker_id: int = 0,
+    node_id: int = DEFAULT_ID,
+    worker_id: int = DEFAULT_ID,
     clock_backwards: ClockPolicy = "wait",
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
@@ -356,8 +357,8 @@ def js_safe(
 def bits32(
     *,
     epoch_ms: int,
-    node_id: int = 0,
-    worker_id: int = 0,
+    node_id: int = DEFAULT_ID,
+    worker_id: int = DEFAULT_ID,
     clock_backwards: ClockPolicy = "wait",
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
@@ -403,8 +404,8 @@ def bits32(
 def bits48(
     *,
     epoch_ms: int = DEFAULT_EPOCH_MS,
-    node_id: int = 0,
-    worker_id: int = 0,
+    node_id: int = DEFAULT_ID,
+    worker_id: int = DEFAULT_ID,
     clock_backwards: ClockPolicy = "wait",
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
@@ -444,8 +445,8 @@ def bits48(
 def bits96(
     *,
     epoch_ms: int = DEFAULT_EPOCH_MS,
-    node_id: int = 0,
-    worker_id: int = 0,
+    node_id: int = DEFAULT_ID,
+    worker_id: int = DEFAULT_ID,
     clock_backwards: ClockPolicy = "wait",
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",

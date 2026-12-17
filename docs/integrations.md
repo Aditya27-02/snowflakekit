@@ -29,7 +29,7 @@ Use `SnowflakeIDStr` on every model that is serialised for a JavaScript client. 
 ```python
 from snowflakekit import SnowflakeGenerator, SnowflakeID
 
-gen = SnowflakeGenerator()
+gen = SnowflakeGenerator(worker_ids=0)
 
 
 def new_order_id() -> SnowflakeID:
@@ -147,8 +147,12 @@ For classic mappings, `snowflake_column(gen)` returns a `Column`. Both raise `Co
 `SnowflakeField` is a `BigIntegerField` that fills itself on insert when the value is empty. An explicit value is kept.
 
 ```python
+import os
+
 import django
 from django.conf import settings
+
+os.environ["SNOWFLAKEKIT_WORKER_ID"] = "0"  # one distinct value per process
 
 settings.configure(  # in a real project this is your settings module
     DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
@@ -176,7 +180,7 @@ print(order.id)  # filled on insert
 assert Order.objects.create(id=42, total=1).id == 42  # an explicit value is kept
 ```
 
-Without an explicit `generator=`, every field shares one module-level generator built on the first insert from `SnowflakeConfig.from_env()`. Set `SNOWFLAKEKIT_WORKER_ID` (and the other `SNOWFLAKEKIT_*` variables) per process. To use a lease provider, build your own generator and pass it:
+Without an explicit `generator=`, every field shares one module-level generator built on the first insert from `SnowflakeConfig.from_env()`. **Every process needs a distinct worker ID, and the default is 0.** If no worker or node ID is set in the environment, every gunicorn or uvicorn worker issues IDs as worker 0, so IDs collide, and the first insert emits an `InsecureWorkerIdWarning`. Set `SNOWFLAKEKIT_WORKER_ID` (and the other `SNOWFLAKEKIT_*` variables) to a different value in each process, or use a lease provider: build your own generator and pass it: build your own generator and pass it:
 
 ```python no-run
 from snowflakekit import SnowflakeGenerator
@@ -193,14 +197,17 @@ The generator never appears in migrations. An async-only provider is rejected wi
 
 ## Tortoise ORM
 
-`SnowflakeField` is a `BigIntField` with the same rules as the Django field: an explicit `generator=`, else a lazily created default from `SnowflakeConfig.from_env()`. It is never database-generated.
+`SnowflakeField` is a `BigIntField` with the same rules as the Django field: an explicit `generator=`, else a lazily created default from `SnowflakeConfig.from_env()`. It is never database-generated. The same multi-process rule applies: the default worker ID is 0, so set `SNOWFLAKEKIT_WORKER_ID` per process or pass a `generator=` built with a lease provider, or the first insert emits an `InsecureWorkerIdWarning`.
 
 ```python
 import asyncio
+import os
 
 from tortoise import Model, Tortoise, fields
 
 from snowflakekit.integrations.tortoise import SnowflakeField
+
+os.environ["SNOWFLAKEKIT_WORKER_ID"] = "0"  # one distinct value per process
 
 
 class Order(Model):

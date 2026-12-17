@@ -114,7 +114,9 @@ from snowflakekit import ClockMovedBackwardsError, SnowflakeConfig, SnowflakeGen
 from snowflakekit.testing import FakeClock
 
 clock = FakeClock()
-gen = SnowflakeGenerator(SnowflakeConfig(clock_backwards="raise"), clock=clock)
+gen = SnowflakeGenerator(
+    SnowflakeConfig(clock_backwards="raise"), worker_ids=0, clock=clock
+)
 gen.next_id()
 clock.set_ms(clock.now_ms() - 5)  # NTP steps the clock back 5 ms
 try:

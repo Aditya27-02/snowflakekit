@@ -17,6 +17,11 @@ import pytest
 from snowflakekit import SnowflakeConfig, SnowflakeGenerator
 from snowflakekit.testing import FakeClock
 
+# These tests exercise the generator, not worker-ID policy.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:no worker ID was set:snowflakekit.errors.InsecureWorkerIdWarning"
+)
+
 
 def run_threads(n: int, work: Callable[[], list[int]]) -> list[list[int]]:
     """Run ``work`` in ``n`` threads released together; return each result."""

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import os
+import warnings
 
 import pytest
 
@@ -23,7 +24,12 @@ if not settings.configured:
 
 from django.db import connection, models
 
-from snowflakekit import ConfigError, SnowflakeConfig, SnowflakeGenerator
+from snowflakekit import (
+    ConfigError,
+    InsecureWorkerIdWarning,
+    SnowflakeConfig,
+    SnowflakeGenerator,
+)
 from snowflakekit.integrations import django as sfk_django
 from snowflakekit.integrations.django import SnowflakeField
 from snowflakekit.testing import FakeClock
@@ -50,6 +56,8 @@ def _tables(monkeypatch):
     # caller's environment out of it.
     for name in [n for n in os.environ if n.startswith("SNOWFLAKEKIT_")]:
         monkeypatch.delenv(name)
+    # An explicit ID: the default generator would warn without one.
+    monkeypatch.setenv("SNOWFLAKEKIT_WORKER_ID", "0")
     sfk_django._reset_default_generator()
     with connection.schema_editor() as editor:
         editor.create_model(Order)
@@ -65,7 +73,7 @@ def test_save_create_bulk_fill_increasing_ids(monkeypatch):
     # Pin the shared generator to a fake clock: on the wall clock a backwards
     # step past max_backwards_ms raises instead of issuing, which made this
     # test depend on the host clock.
-    cfg = SnowflakeConfig()
+    cfg = SnowflakeConfig(worker_id=0)
     monkeypatch.setattr(
         sfk_django, "_default_generator", SnowflakeGenerator(cfg, clock=FakeClock())
     )
@@ -77,7 +85,7 @@ def test_save_create_bulk_fill_increasing_ids(monkeypatch):
     assert all(isinstance(i, int) for i in ids)
     assert all(x < y for x, y in itertools.pairwise(ids))  # strictly increasing
     for i in ids:
-        info = SnowflakeGenerator(cfg).parse(i)
+        info = SnowflakeGenerator(cfg, worker_ids=0).parse(i)
         assert (info.node_id, info.worker_id) == (0, 0)
     assert Order.objects.count() == 4
 
@@ -130,7 +138,7 @@ def test_explicit_generator_used():
 
 
 def test_deconstruct_drops_generator():
-    gen = SnowflakeGenerator()
+    gen = SnowflakeGenerator(worker_ids=0)
     f = SnowflakeField(primary_key=True, generator=gen)
     _, path, args, kwargs = f.deconstruct()
     assert "generator" not in kwargs
@@ -146,7 +154,7 @@ def test_wide_layout_rejected():
     )
     assert cfg.total_bits == 64
     with pytest.raises(ConfigError, match="BIGINT"):
-        SnowflakeField(generator=SnowflakeGenerator(cfg))
+        SnowflakeField(generator=SnowflakeGenerator(cfg, worker_ids=0))
 
 
 def test_async_provider_rejected():
@@ -160,3 +168,17 @@ def test_async_provider_rejected():
     gen = SnowflakeGenerator(worker_ids=AsyncProv())
     with pytest.raises(TypeError):
         SnowflakeField(generator=gen)
+
+
+def test_default_generator_warns_without_worker_id(monkeypatch):
+    monkeypatch.delenv("SNOWFLAKEKIT_WORKER_ID")
+    sfk_django._reset_default_generator()
+    with pytest.warns(InsecureWorkerIdWarning, match="worker ID 0"):
+        Order.objects.create()
+
+
+def test_default_generator_does_not_warn_with_worker_id():
+    sfk_django._reset_default_generator()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", InsecureWorkerIdWarning)
+        Order.objects.create()

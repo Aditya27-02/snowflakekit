@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import warnings
+
 import pytest
 
 pytest.importorskip("tortoise")
 
 from tortoise import Model, Tortoise, fields
 
-from snowflakekit import SnowflakeConfig, SnowflakeGenerator
+from snowflakekit import InsecureWorkerIdWarning, SnowflakeConfig, SnowflakeGenerator
 from snowflakekit.errors import ConfigError
 from snowflakekit.integrations import tortoise as tmod
 from snowflakekit.integrations.tortoise import SnowflakeField
@@ -29,7 +31,8 @@ class PlainItem(Model):
 
 
 @pytest.fixture(autouse=True)
-async def db():
+async def db(monkeypatch):
+    monkeypatch.setenv("SNOWFLAKEKIT_WORKER_ID", "0")
     tmod._reset_default_generator()
     await Tortoise.init(db_url="sqlite://:memory:", modules={"models": [__name__]})
     await Tortoise.generate_schemas()
@@ -110,3 +113,17 @@ def test_async_provider_rejected():
         SnowflakeField(
             generator=SnowflakeGenerator(SnowflakeConfig(), worker_ids=AsyncProv())
         )
+
+
+async def test_default_generator_warns_without_worker_id(monkeypatch):
+    monkeypatch.delenv("SNOWFLAKEKIT_WORKER_ID")
+    tmod._reset_default_generator()
+    with pytest.warns(InsecureWorkerIdWarning, match="worker ID 0"):
+        await DefItem.create()
+
+
+async def test_default_generator_does_not_warn_with_worker_id():
+    tmod._reset_default_generator()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", InsecureWorkerIdWarning)
+        await DefItem.create()

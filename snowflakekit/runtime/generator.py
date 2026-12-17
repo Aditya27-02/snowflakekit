@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+import warnings
 from collections.abc import Callable
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from ..core.config import SnowflakeConfig
 from ..core.info import SnowflakeID, parse_with
-from ..errors import ConfigError, ForkedGeneratorError
+from ..errors import ConfigError, ForkedGeneratorError, InsecureWorkerIdWarning
 from ..providers.base import is_async_provider
 from . import fork as _fork
 from .clock import SystemClock, make_clock, sub_ms_reader
@@ -40,6 +41,13 @@ _ASYNC_ONLY_MSG = (
 _FORKED_MSG = (
     "this generator has a static worker ID and was inherited by a forked child "
     "process; create a new generator with a new worker ID in the child"
+)
+_DEFAULT_IDS_MSG = (
+    "no worker ID was set (worker_ids=None and the config's node_id and "
+    "worker_id are at their defaults), so this generator uses worker ID 0. "
+    "Every process that does this produces duplicate IDs. Pass worker_ids=, "
+    "set SNOWFLAKEKIT_WORKER_ID per process, or use a lease provider "
+    "(see docs/worker-ids.md)"
 )
 _CLOSED_MSG = "the generator is closed"
 
@@ -77,6 +85,11 @@ class SnowflakeGenerator:
         ConfigError: Static worker IDs are out of range for the layout.
         TypeError: ``worker_ids`` has an unsupported type.
         ValueError: ``max_floor_ahead_ms`` or ``max_floor_skips`` is negative.
+
+    Warns:
+        InsecureWorkerIdWarning: ``worker_ids`` is None and the config's
+            ``node_id`` and ``worker_id`` were both left at their defaults:
+            every process then uses worker ID 0 and issues duplicate IDs.
     """
 
     def __init__(
@@ -91,6 +104,8 @@ class SnowflakeGenerator:
         on_suspect_floor: Callable[[Lease, int], None] | None = None,
     ) -> None:
         cfg = config if config is not None else SnowflakeConfig()
+        if worker_ids is None and cfg.ids_defaulted:
+            warnings.warn(_DEFAULT_IDS_MSG, InsecureWorkerIdWarning, stacklevel=2)
         self._config = cfg
         self._clock: Clock = clock if clock is not None else make_clock(cfg.clock)
         self._on_clock_skew = on_clock_skew

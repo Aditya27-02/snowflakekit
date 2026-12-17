@@ -25,7 +25,7 @@ config = SnowflakeConfig()
 report = config.describe()
 print(report)
 
-gen = SnowflakeGenerator(config)
+gen = SnowflakeGenerator(config, worker_ids=0)
 snowflake_id = gen.next_id()
 info = gen.parse(snowflake_id)
 print(info.timestamp_ms, info.node_id, info.worker_id, info.sequence)

@@ -5,18 +5,39 @@ description: How to give every generator process its own node and worker ID, whi
 
 # Worker IDs
 
-Two processes that issue IDs with the same node ID and worker ID in the same time unit can produce the same ID. Everything on this page is about stopping that. A generator gets its `(node_id, worker_id)` pair from the `worker_ids` argument:
+Two processes that issue IDs with the same node ID and worker ID in the same time unit can produce the same ID. Everything on this page is about stopping that. **Every process needs its own worker ID, and the default is 0.** `SnowflakeGenerator()` with no `worker_ids` and no node or worker ID in the config gives every process worker 0, so a second process produces duplicates. The generator emits an `InsecureWorkerIdWarning` when that happens. Give each process a distinct ID with `worker_ids=`, `SNOWFLAKEKIT_WORKER_ID` or a lease provider. A generator gets its `(node_id, worker_id)` pair from the `worker_ids` argument:
 
 ```python
 from snowflakekit import SnowflakeConfig, SnowflakeGenerator
 
 config = SnowflakeConfig()  # 5 node bits, 5 worker bits: 1024 combinations
 
-SnowflakeGenerator(config)                          # uses config.node_id / config.worker_id
+SnowflakeGenerator(SnowflakeConfig(worker_id=3))      # uses config.node_id / config.worker_id
 SnowflakeGenerator(config, worker_ids=7)            # worker 7, node from the config
 SnowflakeGenerator(config, worker_ids=(2, 7))       # node 2, worker 7
 SnowflakeGenerator(config, worker_ids=lambda: 9)    # a callable returning either form
 ```
+
+The warning case, and the three ways to avoid it:
+
+```python
+import warnings
+
+from snowflakekit import InsecureWorkerIdWarning, SnowflakeConfig, SnowflakeGenerator
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    SnowflakeGenerator()  # worker 0 in every process that does this
+assert caught[0].category is InsecureWorkerIdWarning
+
+# No warning: the ID is set on purpose.
+SnowflakeGenerator(worker_ids=0)                     # one process only
+SnowflakeGenerator(SnowflakeConfig(worker_id=4))     # from your own setting
+env = {"SNOWFLAKEKIT_WORKER_ID": "5"}               # normally os.environ
+SnowflakeGenerator(SnowflakeConfig.from_env(environ=env))
+```
+
+`from_env()` stays quiet only when the variable is set. An explicit `0` never warns, so it is on you to keep IDs distinct across processes.
 
 Anything else is a provider: an object with `acquire(config)`, `renew(lease, last_timestamp_ms)` and `release(lease, last_timestamp_ms)`. There are two kinds.
 
@@ -27,7 +48,7 @@ Anything else is a provider: an object with `acquire(config)`, `renew(lease, las
 
 | Deployment | Use | Kind | Why |
 | --- | --- | --- | --- |
-| One process | `worker_ids=0` (or nothing) | static | Nothing else issues IDs. |
+| One process | `worker_ids=0` | static | Nothing else issues IDs. Leaving it out works but warns. |
 | Gunicorn / uvicorn workers on one host | `SlotProvider` | lease (local) | Each worker claims its own lock file; a crashed worker frees its slot at once. |
 | Kubernetes StatefulSet | `K8sOrdinalProvider` | static | Pod ordinals are stable and unique inside the set. |
 | Kubernetes Deployment | `RedisProvider`, `PostgresProvider`, `MySQLProvider`, `ZooKeeperProvider` or `EtcdProvider` | lease | Pod names are random and replaced on every rollout. Use the backend you already run. |

@@ -28,6 +28,8 @@ The default layout is now Twitter-style 41/5/5/12 bits, signed, with the same ep
 `settings`, `pydantic`, `sqlalchemy`, `django`, `tortoise`, `redis`, `postgres` (`psycopg[binary]`), `asyncpg`, `mysql`, `zookeeper` and `etcd`; `all` installs every one.
 
 ### Changed
+
+- `SnowflakeGenerator` emits `InsecureWorkerIdWarning` when it is built with `worker_ids=None` and the config left both `node_id` and `worker_id` at their defaults: every process then uses worker ID 0 and issues duplicate IDs. An explicit `0` (argument, config, environment variable) does not warn. The Django and Tortoise default generators warn the same way when `SNOWFLAKEKIT_WORKER_ID` is unset. `SnowflakeConfig.ids_defaulted` reports the state. No default changes. See [worker IDs](docs/worker-ids.md).
 - `bits32` is now 31 bits (21 time in 1 s units, 2 worker, 8 sequence) so every ID fits a signed 32-bit `INT` (at most `2**31 - 1`). Before, IDs set bit 32 about 12 days after the epoch and overflowed an `INT` column. Lifetime (about 24 days) and 256 IDs/s per generator are unchanged; the worker ID range drops from 0..7 to 0..3.
 - New `SnowflakeConfig.max_bits` (also `from_layout`, `from_env`/`SNOWFLAKEKIT_MAX_BITS`, `from_mapping` and `Settings`): a layout wider than `max_bits` raises `ConfigError`. `bits32` sets it to 31.
 - `describe()` reports `fits int32 (signed)` and `int32 safe until` (`LayoutReport.fits_int32_signed`, `int32_safe_until`).

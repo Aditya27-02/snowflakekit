@@ -11,7 +11,7 @@ uses only the standard library; providers and integrations are optional extras.
 ```python
 from snowflakekit import SnowflakeGenerator
 
-gen = SnowflakeGenerator()
+gen = SnowflakeGenerator(worker_ids=0)
 print(gen.next_id())  # e.g. 310931223683792896
 ```
 

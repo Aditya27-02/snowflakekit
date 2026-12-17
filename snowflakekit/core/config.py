@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_EPOCH_MS",
+    "DEFAULT_ID",
     "DISCORD_EPOCH_MS",
     "INSTAGRAM_EPOCH_MS",
     "MASTODON_EPOCH_MS",
@@ -43,6 +44,27 @@ SONYFLAKE_V1_EPOCH_MS: Final[int] = 1409529600000
 # Epoch that decodes public Instagram IDs (2011-08-24 21:07:01.721 UTC).
 INSTAGRAM_EPOCH_MS: Final[int] = 1314220021721
 MASTODON_EPOCH_MS: Final[int] = 0
+
+
+class _DefaultId(int):
+    """The value of a node or worker ID nobody set.
+
+    It equals, hashes and prints as ``0``. It lets a config tell "left at the
+    default" from "set to 0" (see :attr:`SnowflakeConfig.ids_defaulted`) and
+    survives ``dataclasses.replace``, copy and pickle because it is stored
+    as is.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "0"
+
+    def __reduce__(self) -> tuple[type[_DefaultId], tuple[int]]:
+        return (_DefaultId, (0,))
+
+
+DEFAULT_ID: Final[int] = _DefaultId(0)
 
 ClockPolicy = Literal["wait", "raise", "logical"]
 ClockKind = Literal["system", "monotonic"]
@@ -92,8 +114,8 @@ class SnowflakeConfig:
     node_bits: int = 5
     worker_bits: int = 5
     sequence_bits: int = 12
-    node_id: int = 0
-    worker_id: int = 0
+    node_id: int = DEFAULT_ID
+    worker_id: int = DEFAULT_ID
     signed: bool = True
     order: tuple[SegmentKind, ...] = ("time", "node", "worker", "sequence")
     clock_backwards: ClockPolicy = "wait"
@@ -209,6 +231,18 @@ class SnowflakeConfig:
         return self._layout
 
     @property
+    def ids_defaulted(self) -> bool:
+        """True if neither ``node_id`` nor ``worker_id`` was set.
+
+        An explicit ``0`` counts as set. Every process built from such a
+        config gets worker ID 0, so IDs collide across processes unless a
+        ``worker_ids=`` argument or provider overrides them.
+        """
+        return isinstance(self.node_id, _DefaultId) and isinstance(
+            self.worker_id, _DefaultId
+        )
+
+    @property
     def total_bits(self) -> int:
         """Width of the ID in bits."""
         return self._layout.total_bits
@@ -290,8 +324,8 @@ class SnowflakeConfig:
         layout: Layout,
         *,
         epoch_ms: int = DEFAULT_EPOCH_MS,
-        node_id: int = 0,
-        worker_id: int = 0,
+        node_id: int = DEFAULT_ID,
+        worker_id: int = DEFAULT_ID,
         clock_backwards: ClockPolicy = "wait",
         max_backwards_ms: int = 10,
         clock: ClockKind = "system",
@@ -336,8 +370,8 @@ class SnowflakeConfig:
         cls,
         *,
         epoch_ms: int = TWITTER_EPOCH_MS,
-        node_id: int = 0,
-        worker_id: int = 0,
+        node_id: int = DEFAULT_ID,
+        worker_id: int = DEFAULT_ID,
         clock_backwards: ClockPolicy = "wait",
         max_backwards_ms: int = 10,
         clock: ClockKind = "system",
@@ -359,8 +393,8 @@ class SnowflakeConfig:
         cls,
         *,
         epoch_ms: int = SONYFLAKE_EPOCH_MS,
-        node_id: int = 0,
-        worker_id: int = 0,
+        node_id: int = DEFAULT_ID,
+        worker_id: int = DEFAULT_ID,
         clock_backwards: ClockPolicy = "wait",
         max_backwards_ms: int = 10,
         clock: ClockKind = "system",
@@ -382,8 +416,8 @@ class SnowflakeConfig:
         cls,
         *,
         epoch_ms: int = DISCORD_EPOCH_MS,
-        node_id: int = 0,
-        worker_id: int = 0,
+        node_id: int = DEFAULT_ID,
+        worker_id: int = DEFAULT_ID,
         clock_backwards: ClockPolicy = "wait",
         max_backwards_ms: int = 10,
         clock: ClockKind = "system",
@@ -405,8 +439,8 @@ class SnowflakeConfig:
         cls,
         *,
         epoch_ms: int = INSTAGRAM_EPOCH_MS,
-        node_id: int = 0,
-        worker_id: int = 0,
+        node_id: int = DEFAULT_ID,
+        worker_id: int = DEFAULT_ID,
         clock_backwards: ClockPolicy = "wait",
         max_backwards_ms: int = 10,
         clock: ClockKind = "system",
@@ -428,8 +462,8 @@ class SnowflakeConfig:
         cls,
         *,
         epoch_ms: int = MASTODON_EPOCH_MS,
-        node_id: int = 0,
-        worker_id: int = 0,
+        node_id: int = DEFAULT_ID,
+        worker_id: int = DEFAULT_ID,
         clock_backwards: ClockPolicy = "wait",
         max_backwards_ms: int = 10,
         clock: ClockKind = "system",
@@ -451,8 +485,8 @@ class SnowflakeConfig:
         cls,
         *,
         epoch_ms: int = DEFAULT_EPOCH_MS,
-        node_id: int = 0,
-        worker_id: int = 0,
+        node_id: int = DEFAULT_ID,
+        worker_id: int = DEFAULT_ID,
         clock_backwards: ClockPolicy = "wait",
         max_backwards_ms: int = 10,
         clock: ClockKind = "system",
@@ -474,8 +508,8 @@ class SnowflakeConfig:
         cls,
         *,
         epoch_ms: int,
-        node_id: int = 0,
-        worker_id: int = 0,
+        node_id: int = DEFAULT_ID,
+        worker_id: int = DEFAULT_ID,
         clock_backwards: ClockPolicy = "wait",
         max_backwards_ms: int = 10,
         clock: ClockKind = "system",
@@ -497,8 +531,8 @@ class SnowflakeConfig:
         cls,
         *,
         epoch_ms: int = DEFAULT_EPOCH_MS,
-        node_id: int = 0,
-        worker_id: int = 0,
+        node_id: int = DEFAULT_ID,
+        worker_id: int = DEFAULT_ID,
         clock_backwards: ClockPolicy = "wait",
         max_backwards_ms: int = 10,
         clock: ClockKind = "system",
@@ -520,8 +554,8 @@ class SnowflakeConfig:
         cls,
         *,
         epoch_ms: int = DEFAULT_EPOCH_MS,
-        node_id: int = 0,
-        worker_id: int = 0,
+        node_id: int = DEFAULT_ID,
+        worker_id: int = DEFAULT_ID,
         clock_backwards: ClockPolicy = "wait",
         max_backwards_ms: int = 10,
         clock: ClockKind = "system",
