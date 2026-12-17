@@ -9,13 +9,13 @@ Example::
         id = SnowflakeField(primary_key=True)
 
 The ID is filled on insert when the attribute is ``None``; an explicit value is
-kept. Without ``generator=`` every field shares one lazily created default
-generator built from ``SnowflakeConfig.from_env()`` (``SNOWFLAKEKIT_*``).
+kept. The generator is looked up in :mod:`snowflakekit.registry` on every insert, so
+register it in ``AppConfig.ready()`` with ``set_default_generator``. ``generator=``
+takes a generator object, a registry name, or ``None`` for the default.
 """
 
 from __future__ import annotations
 
-import threading
 from typing import Any
 
 from ..errors import ConfigError, MissingExtraError
@@ -25,36 +25,10 @@ try:
 except ImportError as exc:  # pragma: no cover - exercised with sys.modules patched
     raise MissingExtraError("django", "django") from exc
 
-from ..core.config import SnowflakeConfig
+from ..registry import _resolve
 from ..runtime.generator import SnowflakeGenerator
 
 __all__ = ["SnowflakeField"]
-
-_default_lock = threading.Lock()
-_default_generator: SnowflakeGenerator | None = None
-
-
-def _get_default_generator() -> SnowflakeGenerator:
-    """Return the shared default generator, creating it on first use."""
-    global _default_generator
-    gen = _default_generator
-    if gen is None:
-        with _default_lock:
-            gen = _default_generator
-            if gen is None:
-                gen = SnowflakeGenerator(SnowflakeConfig.from_env())
-                _check_generator(gen)
-                _default_generator = gen
-    return gen
-
-
-def _reset_default_generator() -> None:
-    """Drop the shared default generator (for tests)."""
-    global _default_generator
-    with _default_lock:
-        gen, _default_generator = _default_generator, None
-    if gen is not None:
-        gen.close()
 
 
 def _check_generator(gen: SnowflakeGenerator) -> None:
@@ -64,41 +38,45 @@ def _check_generator(gen: SnowflakeGenerator) -> None:
             "(a signed 64-bit column holds at most 63 bits)",
             field="layout",
         )
-    if gen.is_async:
-        raise TypeError(
-            "SnowflakeField needs a generator with a synchronous worker-ID "
-            "provider; Django calls pre_save synchronously"
-        )
 
 
 class SnowflakeField(models.BigIntegerField):  # type: ignore[misc]
     """A ``BigIntegerField`` that fills itself with a Snowflake ID on insert.
 
     Args:
-        generator: The generator to use. Defaults to a shared one built from
-            ``SnowflakeConfig.from_env()`` on first insert.
+        generator: A generator object (used directly), a registry name, or
+            ``None`` for the registry default. Looked up on every insert.
     """
 
     description = "Snowflake ID"
 
     def __init__(
-        self, *args: Any, generator: SnowflakeGenerator | None = None, **kwargs: Any
+        self,
+        *args: Any,
+        generator: SnowflakeGenerator | str | None = None,
+        **kwargs: Any,
     ) -> None:
-        if generator is not None:
+        if isinstance(generator, SnowflakeGenerator):
             _check_generator(generator)
         self._generator = generator
+        self._checked: SnowflakeGenerator | None = None
         super().__init__(*args, **kwargs)
 
     def deconstruct(self) -> tuple[str, str, list[Any], dict[str, Any]]:
-        """Return field details for migrations; ``generator`` is never serialised."""
+        """Return field details for migrations; ``generator`` is never serialised.
+
+        This holds for a generator object and for a registry name alike.
+        """
         name, path, args, kwargs = super().deconstruct()
         kwargs.pop("generator", None)
         return name, path, args, kwargs
 
     def _gen(self) -> SnowflakeGenerator:
-        return (
-            self._generator if self._generator is not None else _get_default_generator()
-        )
+        gen = _resolve(self._generator)
+        if gen is not self._checked:
+            _check_generator(gen)
+            self._checked = gen
+        return gen
 
     def get_pk_value_on_save(self, instance: models.Model) -> Any:
         """Generate the ID before insert when this field is the primary key.

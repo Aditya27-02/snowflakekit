@@ -34,10 +34,29 @@ if TYPE_CHECKING:
 
 __all__ = ["SnowflakeGenerator"]
 
-_ASYNC_ONLY_MSG = (
-    "this generator uses an async worker-ID provider; use anext_id()/anext_ids() "
-    "and astart()/aclose() instead of the sync methods"
+
+def _on_event_loop() -> bool:
+    """True if an asyncio event loop is running on this thread."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+_LOOP_ACQUIRE_MSG = (
+    "next_id() is acquiring a worker-ID lease on an event loop thread, which "
+    "blocks the event loop until the backend answers. Call 'await gen.astart()' "
+    "(or gen.start()) once at startup, for example in the app's lifespan, or "
+    "use anext_id()"
 )
+_LOOP_SLEEP_MSG = (
+    "next_id() is sleeping {ms:.0f} ms on an event loop thread to wait for the "
+    "sequence or the clock, which blocks the event loop. Use anext_id() in "
+    "async code, or a layout with more sequence bits"
+)
+# A sync sequence/clock wait longer than this on an event loop thread warns.
+_LOOP_SLEEP_WARN_S = 0.010
 _FORKED_MSG = (
     "this generator has a static worker ID and was inherited by a forked child "
     "process; create a new generator with a new worker ID in the child"
@@ -121,6 +140,7 @@ class SnowflakeGenerator:
         self._unit_ms = cfg.time_unit_ms
         self._max_sequence = self._step_cfg.max_sequence
         self._max_unit = self._step_cfg.max_unit
+        # Informational only: every provider works with sync and async calls.
         self._async_provider = is_async_provider(worker_ids)
         # For the system clock the hot path calls time.time_ns() itself, not
         # the now_ms() wrapper. Both are looked up on every call (never bound
@@ -170,8 +190,9 @@ class SnowflakeGenerator:
         self._ids_generated = 0
         self._sequence_waits = 0
         self._clock_backwards_events = 0
-        # The event loop the async methods last ran on (async providers).
-        self._bound_loop: asyncio.AbstractEventLoop | None = None
+        # One-time warnings of the sync slow path on an event loop thread.
+        self._warned_loop_acquire = False
+        self._warned_loop_sleep = False
 
         if is_static:
             # Static leases are known now: validate the IDs at construction.
@@ -194,8 +215,17 @@ class SnowflakeGenerator:
         return self._config
 
     @property
+    def closed(self) -> bool:
+        """Whether :meth:`close` or :meth:`aclose` was called."""
+        return self._closed
+
+    @property
     def is_async(self) -> bool:
-        """Whether the worker-ID provider is async (use ``anext_id``)."""
+        """Whether the worker-ID provider is async.
+
+        Informational: sync and async methods work with every provider (an
+        async provider's I/O runs on the library's own loop thread).
+        """
         return self._async_provider
 
     @property
@@ -447,27 +477,36 @@ class SnowflakeGenerator:
         if wait.reason == "backwards" and self._on_clock_skew is not None:
             self._on_clock_skew(wait.backwards_ms)
 
-    def _check_sync_allowed(self) -> None:
-        if self._async_provider:
-            raise TypeError(_ASYNC_ONLY_MSG)
+    def _sync_ensure(self, stacklevel: int) -> None:
+        """Sync slow path: get a lease, warning once if on an event loop."""
+        if (
+            not self._warned_loop_acquire
+            and self._holder.generation == 0
+            and _on_event_loop()
+        ):
+            self._warned_loop_acquire = True
+            warnings.warn(_LOOP_ACQUIRE_MSG, RuntimeWarning, stacklevel=stacklevel + 1)
+        self._holder.ensure()
 
-    def _check_loop(self) -> None:
-        """Move the lease heartbeat to the running loop if the loop changed.
-
-        One identity compare per call; the holder is touched only on a change.
-        """
-        loop = asyncio.get_running_loop()
-        if loop is not self._bound_loop:
-            self._bound_loop = loop
-            self._holder.bind_loop()
+    def _sync_sleep(self, wait: Wait, stacklevel: int) -> None:
+        """Sync slow path: sleep out ``wait``, warning once if on an event loop."""
+        self._report_wait(wait)
+        seconds = wait.seconds
+        if (
+            seconds > _LOOP_SLEEP_WARN_S
+            and not self._warned_loop_sleep
+            and _on_event_loop()
+        ):
+            self._warned_loop_sleep = True
+            warnings.warn(
+                _LOOP_SLEEP_MSG.format(ms=seconds * 1000),
+                RuntimeWarning,
+                stacklevel=stacklevel + 1,
+            )
+        self._clock.sleep(seconds)
 
     async def _aensure(self) -> None:
-        if self._async_provider:
-            await self._holder.aensure()
-            # aensure started the heartbeat on this loop.
-            self._bound_loop = asyncio.get_running_loop()
-        else:
-            await asyncio.to_thread(self._holder.ensure)
+        await asyncio.to_thread(self._holder.ensure)
 
     # -- issuing IDs ---------------------------------------------------------
 
@@ -484,16 +523,17 @@ class SnowflakeGenerator:
     def next_id(self) -> SnowflakeID:
         """Return the next ID, blocking if the sequence is exhausted.
 
+        Works with every provider, also inside an event loop. There, prefer
+        :meth:`anext_id`: a first lease acquire or a long sequence wait
+        blocks the loop, and each is reported once as a ``RuntimeWarning``.
+
         Raises:
-            TypeError: The provider is async-only; use :meth:`anext_id`.
             RuntimeError: The generator is closed.
             ForkedGeneratorError: Static worker IDs used in a forked child.
             EpochInFutureError: The clock is before the configured epoch.
             TimeExhaustedError: The time bits are exhausted.
             ClockMovedBackwardsError: The clock moved back beyond the policy.
         """
-        if self._async_provider:
-            raise TypeError(_ASYNC_ONLY_MSG)
         with self._lock:
             if self._fast:
                 if self._system_clock:
@@ -537,10 +577,9 @@ class SnowflakeGenerator:
                 # SnowflakeID is a NewType over int: no wrapper call per ID.
                 return result  # type: ignore[return-value]
             if isinstance(result, Wait):
-                self._report_wait(result)
-                self._clock.sleep(result.seconds)
+                self._sync_sleep(result, stacklevel=3)
             else:
-                self._holder.ensure()
+                self._sync_ensure(stacklevel=3)
 
     async def anext_id(self) -> SnowflakeID:
         """Return the next ID without blocking the event loop.
@@ -552,8 +591,6 @@ class SnowflakeGenerator:
             TimeExhaustedError: The time bits are exhausted.
             ClockMovedBackwardsError: The clock moved back beyond the policy.
         """
-        if self._async_provider:
-            self._check_loop()
         with self._lock:
             if self._fast:
                 if self._system_clock:
@@ -611,21 +648,18 @@ class SnowflakeGenerator:
 
         Raises:
             ValueError: ``n`` is less than 1.
-            TypeError: The provider is async-only; use :meth:`anext_ids`.
         """
         if n == 1:
             return [self.next_id()]
         if n < 1:
             raise ValueError(f"n must be >= 1, got {n}")
-        self._check_sync_allowed()
         out: list[int] = []
         while len(out) < n:
             result = self._attempt_batch(out, n - len(out))
             if isinstance(result, Wait):
-                self._report_wait(result)
-                self._clock.sleep(result.seconds)
+                self._sync_sleep(result, stacklevel=2)
             elif result is _NEED_LEASE:
-                self._holder.ensure()
+                self._sync_ensure(stacklevel=2)
         return cast("list[SnowflakeID]", out)
 
     async def anext_ids(self, n: int) -> list[SnowflakeID]:
@@ -638,8 +672,6 @@ class SnowflakeGenerator:
             return [await self.anext_id()]
         if n < 1:
             raise ValueError(f"n must be >= 1, got {n}")
-        if self._async_provider:
-            self._check_loop()
         out: list[int] = []
         while len(out) < n:
             result = self._attempt_batch(out, n - len(out))
@@ -659,11 +691,11 @@ class SnowflakeGenerator:
     def start(self) -> None:
         """Acquire the worker-ID lease now instead of on first use.
 
+        Blocks until the backend answers; in async code use :meth:`astart`.
+
         Raises:
-            TypeError: The provider is async-only; use :meth:`astart`.
             RuntimeError: The generator is closed.
         """
-        self._check_sync_allowed()
         with self._lock:
             self._check_usable()
         self._holder.ensure()
@@ -697,8 +729,6 @@ class SnowflakeGenerator:
             return
         if self._static:
             self._holder.close()
-        elif self._async_provider:
-            await self._holder.aclose()
         else:
             await asyncio.to_thread(self._holder.close)
 

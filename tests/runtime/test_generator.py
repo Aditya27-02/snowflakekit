@@ -502,9 +502,6 @@ class FakeHolder:
     def note_issued(self, timestamp_ms: int) -> None:
         self.noted.append(timestamp_ms)
 
-    def bind_loop(self) -> None:
-        self.calls.append("bind_loop")
-
     def after_fork_in_child(self) -> None:
         self.calls.append("after_fork")
         self.lease = None
@@ -628,36 +625,32 @@ async def test_sync_provider_async_path_uses_thread(
 
 
 async def test_async_provider(holder: FakeHolder, fake_clock: FakeClock) -> None:
+    # Sync and async methods both work; the holder is only called sync, the
+    # async methods from a worker thread.
     gen = SnowflakeGenerator(worker_ids=AsyncLeaseProvider(), clock=fake_clock)
-    with pytest.raises(TypeError, match="anext_id"):
-        gen.next_id()
-    with pytest.raises(TypeError, match="anext_id"):
-        gen.next_ids(2)
-    with pytest.raises(TypeError, match="astart"):
-        gen.start()
+    assert gen.is_async
     async with gen:
-        assert holder.calls == ["aensure"]
+        assert holder.calls == ["ensure"]
+        assert holder.ensure_threads != [threading.get_ident()]
         snowflake_id = await gen.anext_id()
         assert gen.parse(snowflake_id).worker_id == 2
-    assert holder.calls == ["aensure", "aclose"]
+        assert gen.parse(gen.next_id()).worker_id == 2
+        assert len(gen.next_ids(2)) == 2
+        assert len(await gen.anext_ids(2)) == 2
+    assert holder.calls == ["ensure", "close"]
+    assert gen.closed
 
 
-def test_async_methods_rebind_heartbeat_on_a_new_loop(
+def test_async_provider_from_plain_sync_code(
     holder: FakeHolder, fake_clock: FakeClock
 ) -> None:
     gen = SnowflakeGenerator(worker_ids=AsyncLeaseProvider(), clock=fake_clock)
-
-    async def first() -> None:
-        await gen.astart()
-        await gen.anext_id()
-        await gen.anext_ids(2)
-
-    asyncio.run(first())
-    assert holder.calls == ["aensure"]  # same loop: no rebind
-    asyncio.run(gen.anext_id())
-    assert holder.calls == ["aensure", "bind_loop"]
-    asyncio.run(gen.anext_ids(2))
-    assert holder.calls == ["aensure", "bind_loop", "bind_loop"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no loop here: nothing to warn about
+        with gen:
+            gen.next_id()
+            gen.next_ids(3)
+    assert holder.calls == ["ensure", "close"]
 
 
 def test_lease_renews_in_a_second_event_loop() -> None:

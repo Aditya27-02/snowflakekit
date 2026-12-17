@@ -29,8 +29,9 @@ from snowflakekit import (
     InsecureWorkerIdWarning,
     SnowflakeConfig,
     SnowflakeGenerator,
+    reset_generators,
+    set_default_generator,
 )
-from snowflakekit.integrations import django as sfk_django
 from snowflakekit.integrations.django import SnowflakeField
 from snowflakekit.testing import FakeClock
 
@@ -58,7 +59,7 @@ def _tables(monkeypatch):
         monkeypatch.delenv(name)
     # An explicit ID: the default generator would warn without one.
     monkeypatch.setenv("SNOWFLAKEKIT_WORKER_ID", "0")
-    sfk_django._reset_default_generator()
+    reset_generators()
     with connection.schema_editor() as editor:
         editor.create_model(Order)
         editor.create_model(Item)
@@ -66,7 +67,7 @@ def _tables(monkeypatch):
     with connection.schema_editor() as editor:
         editor.delete_model(Item)
         editor.delete_model(Order)
-    sfk_django._reset_default_generator()
+    reset_generators()
 
 
 def test_save_create_bulk_fill_increasing_ids(monkeypatch):
@@ -74,9 +75,7 @@ def test_save_create_bulk_fill_increasing_ids(monkeypatch):
     # step past max_backwards_ms raises instead of issuing, which made this
     # test depend on the host clock.
     cfg = SnowflakeConfig(worker_id=0)
-    monkeypatch.setattr(
-        sfk_django, "_default_generator", SnowflakeGenerator(cfg, clock=FakeClock())
-    )
+    set_default_generator(SnowflakeGenerator(cfg, clock=FakeClock()))
     a = Order()
     a.save()
     b = Order.objects.create()
@@ -112,10 +111,44 @@ def test_non_pk_field_filled():
     assert Item.objects.get(pk=i.pk).sid == i.sid
 
 
-def test_default_generator_honours_worker_id(monkeypatch):
-    monkeypatch.setenv("SNOWFLAKEKIT_WORKER_ID", "7")
-    o = Order.objects.create()
-    assert SnowflakeGenerator(SnowflakeConfig(worker_id=7)).parse(o.id).worker_id == 7
+def test_registered_after_declaration():
+    # Order was declared at import with no generator.
+    with SnowflakeGenerator(worker_ids=3) as gen:
+        set_default_generator(gen)
+        o = Order.objects.create()
+        assert gen.parse(o.id).worker_id == 3
+
+
+def test_named_generator():
+    with SnowflakeGenerator(worker_ids=5) as gen:
+        set_default_generator(gen, name="orders")
+
+        class Named(models.Model):
+            id = SnowflakeField(primary_key=True, generator="orders")
+
+            class Meta:
+                app_label = "sfk_test"
+
+        with connection.schema_editor() as editor:
+            editor.create_model(Named)
+        try:
+            n = Named.objects.create()
+            assert gen.parse(n.id).worker_id == 5
+            _, _, _, kwargs = Named._meta.get_field("id").deconstruct()
+            assert "generator" not in kwargs
+        finally:
+            with connection.schema_editor() as editor:
+                editor.delete_model(Named)
+
+
+def test_wide_layout_checked_on_resolve():
+    cfg = SnowflakeConfig(
+        time_bits=42, node_bits=5, worker_bits=5, sequence_bits=12, signed=False
+    )
+    with SnowflakeGenerator(cfg, worker_ids=0) as gen:
+        set_default_generator(gen)
+        with pytest.raises(ConfigError, match="BIGINT"):
+            Order.objects.create()
 
 
 def test_explicit_generator_used():
@@ -157,7 +190,7 @@ def test_wide_layout_rejected():
         SnowflakeField(generator=SnowflakeGenerator(cfg, worker_ids=0))
 
 
-def test_async_provider_rejected():
+def test_async_provider_generator_accepted():
     class AsyncProv:
         async def acquire(self, config): ...
 
@@ -166,19 +199,16 @@ def test_async_provider_rejected():
         async def release(self, lease, last_timestamp_ms): ...
 
     gen = SnowflakeGenerator(worker_ids=AsyncProv())
-    with pytest.raises(TypeError):
-        SnowflakeField(generator=gen)
+    assert SnowflakeField(generator=gen) is not None
 
 
 def test_default_generator_warns_without_worker_id(monkeypatch):
     monkeypatch.delenv("SNOWFLAKEKIT_WORKER_ID")
-    sfk_django._reset_default_generator()
     with pytest.warns(InsecureWorkerIdWarning, match="worker ID 0"):
         Order.objects.create()
 
 
 def test_default_generator_does_not_warn_with_worker_id():
-    sfk_django._reset_default_generator()
     with warnings.catch_warnings():
         warnings.simplefilter("error", InsecureWorkerIdWarning)
         Order.objects.create()

@@ -9,12 +9,25 @@ pytest.importorskip("sqlalchemy")
 from sqlalchemy import BigInteger, Column, create_engine, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session
 
-from snowflakekit import ConfigError, SnowflakeConfig, SnowflakeGenerator
+from snowflakekit import (
+    ConfigError,
+    SnowflakeConfig,
+    SnowflakeGenerator,
+    reset_generators,
+    set_default_generator,
+)
 from snowflakekit.core.info import parse_with
 from snowflakekit.integrations.sqlalchemy import (
     snowflake_column,
     snowflake_mapped_column,
 )
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    reset_generators()
+    yield
+    reset_generators()
 
 
 def _gen() -> SnowflakeGenerator:
@@ -80,3 +93,70 @@ def test_wide_layout_rejected() -> None:
         snowflake_column(gen)
     with pytest.raises(ConfigError, match="Numeric"):
         snowflake_mapped_column(gen)
+
+
+def _make_model(*args: object):
+    class Base(DeclarativeBase):
+        pass
+
+    class Item(Base):
+        __tablename__ = "items"
+        id: Mapped[int] = snowflake_mapped_column(*args)  # type: ignore[arg-type]
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    return Item, engine
+
+
+def _insert_ids(item, engine) -> list[int]:
+    with Session(engine) as s:
+        s.add_all([item() for _ in range(3)])
+        s.commit()
+        ids = list(s.scalars(select(item.id).order_by(item.id)))
+    engine.dispose()
+    return ids
+
+
+def test_registered_after_declaration() -> None:
+    item, engine = _make_model()  # declared first, no generator
+    with SnowflakeGenerator(worker_ids=3) as gen:
+        set_default_generator(gen)
+        ids = _insert_ids(item, engine)
+        assert {gen.parse(i).worker_id for i in ids} == {3}
+
+
+def test_named_generator() -> None:
+    item, engine = _make_model("orders")
+    with SnowflakeGenerator(worker_ids=5) as gen:
+        set_default_generator(gen, name="orders")
+        ids = _insert_ids(item, engine)
+        assert {gen.parse(i).worker_id for i in ids} == {5}
+
+
+def test_core_column_registry_default() -> None:
+    from sqlalchemy import MetaData, Table, insert
+
+    t = Table("t", MetaData(), snowflake_column(name="id"))
+    engine = create_engine("sqlite://")
+    t.metadata.create_all(engine)
+    with SnowflakeGenerator(worker_ids=4) as gen:
+        set_default_generator(gen)
+        with engine.begin() as c:
+            c.execute(insert(t))
+            (row,) = c.execute(select(t.c.id))
+        assert gen.parse(row[0]).worker_id == 4
+    engine.dispose()
+
+
+def test_wide_layout_checked_on_resolve() -> None:
+    item, engine = _make_model()
+    cfg = SnowflakeConfig(
+        time_bits=41, node_bits=10, worker_bits=10, sequence_bits=4, signed=False
+    )
+    with SnowflakeGenerator(cfg, worker_ids=1) as gen:
+        set_default_generator(gen)
+        with Session(engine) as s:
+            s.add(item())
+            with pytest.raises(Exception, match="does not fit BIGINT"):
+                s.commit()
+    engine.dispose()

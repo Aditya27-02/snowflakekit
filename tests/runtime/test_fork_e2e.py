@@ -382,3 +382,66 @@ def test_fork_during_create_table_does_not_deadlock_child(tmp_path: Path) -> Non
         thread.join(10)
     assert not thread.is_alive()
     assert out.isdigit()
+
+
+# -- async providers: the child gets a fresh I/O loop thread --------------------
+
+
+class _AsyncSql:
+    """An async provider over the shared SQLite file (so parent and child
+    contend for the same slots), noting the loop each call runs on."""
+
+    def __init__(self, inner: SqlLeaseProvider) -> None:
+        self.inner = inner
+        self.loops: list[asyncio.AbstractEventLoop] = []
+
+    async def acquire(self, config: SnowflakeConfig) -> Lease:
+        self.loops.append(asyncio.get_running_loop())
+        return self.inner.acquire(config)
+
+    async def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:
+        self.loops.append(asyncio.get_running_loop())
+        return self.inner.renew(lease, last_timestamp_ms)
+
+    async def release(self, lease: Lease, last_timestamp_ms: int) -> None:
+        self.loops.append(asyncio.get_running_loop())
+        self.inner.release(lease, last_timestamp_ms)
+
+
+def test_async_provider_child_reacquires_on_a_fresh_io_thread(
+    tmp_path: Path,
+) -> None:
+    from snowflakekit.runtime import _iothread
+
+    db = tmp_path / "workers.db"
+    provider = _AsyncSql(_sql_provider(db))
+    gen = SnowflakeGenerator(CFG, worker_ids=provider)  # type: ignore[arg-type]
+    try:
+        parent_ids = gen.next_ids(N // 2)
+        parent_worker = gen.worker_id
+        parent_loop = _iothread.io_loop()
+        parent_thread = _iothread._io._thread
+        assert provider.loops == [parent_loop]
+
+        def child() -> str:
+            ids = gen.next_ids(N // 4) + [gen.next_id() for _ in range(10)]
+            ids.append(asyncio.run(gen.anext_id()))
+            thread = _iothread._io._thread
+            assert thread is not None and thread is not parent_thread
+            assert thread.is_alive()
+            assert provider.loops[-1] is _iothread.io_loop()
+            assert provider.loops[-1] is not parent_loop
+            worker = gen.worker_id
+            gen.close()  # releases the child's own lease on the new thread
+            return f"{worker} {_ids_text(ids)}"
+
+        out = _in_child(child)
+        child_worker, rest = out.split(" ", 1)
+        child_ids = _parse_ids(rest)
+        assert int(child_worker) != parent_worker
+        parent_ids += gen.next_ids(N // 2)
+        assert not set(parent_ids) & set(child_ids)
+        assert gen.worker_id == parent_worker  # the parent's lease is intact
+        assert _slot_owner(db, int(child_worker)) is None  # child released
+    finally:
+        gen.close()

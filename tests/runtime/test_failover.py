@@ -513,8 +513,6 @@ async def test_async_provider_failover(
 ) -> None:
     registry, inner, provider = async_setup
     gen, man = _gen(provider, fake_clock)
-    with pytest.raises(TypeError, match="anext_id"):
-        gen.next_id()
     async with gen:
         a_ids = [await gen.anext_id() for _ in range(100)]
         a_ids += await gen.anext_ids(100)

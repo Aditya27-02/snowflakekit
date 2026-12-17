@@ -8,9 +8,14 @@ pytest.importorskip("tortoise")
 
 from tortoise import Model, Tortoise, fields
 
-from snowflakekit import InsecureWorkerIdWarning, SnowflakeConfig, SnowflakeGenerator
+from snowflakekit import (
+    InsecureWorkerIdWarning,
+    SnowflakeConfig,
+    SnowflakeGenerator,
+    reset_generators,
+    set_default_generator,
+)
 from snowflakekit.errors import ConfigError
-from snowflakekit.integrations import tortoise as tmod
 from snowflakekit.integrations.tortoise import SnowflakeField
 
 GEN = SnowflakeGenerator(SnowflakeConfig(), worker_ids=(1, 2))
@@ -25,6 +30,10 @@ class DefItem(Model):
     id = SnowflakeField(primary_key=True)
 
 
+class NamedItem(Model):
+    id = SnowflakeField(primary_key=True, generator="orders")
+
+
 class PlainItem(Model):
     id = fields.IntField(primary_key=True)
     sid = SnowflakeField(generator=GEN)
@@ -33,13 +42,13 @@ class PlainItem(Model):
 @pytest.fixture(autouse=True)
 async def db(monkeypatch):
     monkeypatch.setenv("SNOWFLAKEKIT_WORKER_ID", "0")
-    tmod._reset_default_generator()
+    reset_generators()
     await Tortoise.init(db_url="sqlite://:memory:", modules={"models": [__name__]})
     await Tortoise.generate_schemas()
     yield
     await Tortoise.close_connections()
     await Tortoise._reset_apps()
-    tmod._reset_default_generator()
+    reset_generators()
 
 
 def _parse(i: int):
@@ -86,13 +95,46 @@ def test_pk_not_generated():
     assert DefItem._meta.fields_map["id"].generated is False
 
 
-async def test_default_generator_honours_worker_env(monkeypatch):
-    monkeypatch.setenv("SNOWFLAKEKIT_WORKER_ID", "7")
-    item = await DefItem.create()
-    assert tmod._get_default_generator().worker_id == 7
-    assert tmod._get_default_generator() is tmod._get_default_generator()
-    assert SnowflakeConfig().layout is not None
-    assert item.id > 0
+async def test_registered_after_declaration():
+    # DefItem was declared at import with no generator.
+    with SnowflakeGenerator(worker_ids=3) as gen:
+        set_default_generator(gen)
+        item = await DefItem.create()
+        assert gen.parse(item.id).worker_id == 3
+
+
+async def test_named_generator():
+    with SnowflakeGenerator(worker_ids=5) as gen:
+        set_default_generator(gen, name="orders")
+        item = await NamedItem.create()
+        assert gen.parse(item.id).worker_id == 5
+
+
+async def test_explicit_generator_ignores_registry():
+    with SnowflakeGenerator(worker_ids=6) as other:
+        set_default_generator(other)
+        item = await PkItem.create()
+    assert _parse(item.id).worker_id == 2
+
+
+async def test_async_provider_generator_accepted():
+    class AsyncProv:
+        async def acquire(self, *a, **k): ...
+        async def renew(self, *a, **k): ...
+        async def release(self, *a, **k): ...
+
+    gen = SnowflakeGenerator(SnowflakeConfig(), worker_ids=AsyncProv())
+    assert SnowflakeField(generator=gen) is not None
+
+
+async def test_wide_layout_checked_on_resolve():
+    wide = SnowflakeConfig(
+        time_bits=42, node_bits=5, worker_bits=5, sequence_bits=12, signed=False
+    )
+    with SnowflakeGenerator(wide, worker_ids=(0, 0)) as gen:
+        set_default_generator(gen)
+        with pytest.raises(ConfigError, match="BIGINT"):
+            await DefItem.create()
 
 
 def test_layout_too_wide():
@@ -103,27 +145,13 @@ def test_layout_too_wide():
         SnowflakeField(generator=SnowflakeGenerator(wide, worker_ids=(0, 0)))
 
 
-def test_async_provider_rejected():
-    class AsyncProv:
-        async def acquire(self, *a, **k): ...
-        async def renew(self, *a, **k): ...
-        async def release(self, *a, **k): ...
-
-    with pytest.raises(TypeError):
-        SnowflakeField(
-            generator=SnowflakeGenerator(SnowflakeConfig(), worker_ids=AsyncProv())
-        )
-
-
 async def test_default_generator_warns_without_worker_id(monkeypatch):
     monkeypatch.delenv("SNOWFLAKEKIT_WORKER_ID")
-    tmod._reset_default_generator()
     with pytest.warns(InsecureWorkerIdWarning, match="worker ID 0"):
         await DefItem.create()
 
 
 async def test_default_generator_does_not_warn_with_worker_id():
-    tmod._reset_default_generator()
     with warnings.catch_warnings():
         warnings.simplefilter("error", InsecureWorkerIdWarning)
         await DefItem.create()

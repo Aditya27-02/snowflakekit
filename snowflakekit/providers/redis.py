@@ -35,6 +35,7 @@ the same cluster node. When nearly every slot is taken, one acquire costs
 
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 import random
@@ -44,7 +45,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 from ..errors import (
     ConfigError,
@@ -373,6 +374,61 @@ class RedisProvider(_RedisLeases):
         self._renew_script = client.register_script(_RENEW_LUA)
         self._release_script = client.register_script(_RELEASE_LUA)
 
+    @classmethod
+    def from_url(
+        cls,
+        url: str,
+        *,
+        namespace: str = "default",
+        ttl_s: float = 30.0,
+        target: SlotTarget = "combined",
+        clock: Clock | None = None,
+        owner: str | None = None,
+        socket_timeout: float | None = None,
+        socket_connect_timeout: float | None = None,
+        **client_kwargs: Any,
+    ) -> RedisProvider:
+        """Build a provider with its own ``redis.Redis`` client from ``url``.
+
+        Args:
+            url: Redis URL, as for ``redis.Redis.from_url``.
+            namespace: As for the constructor.
+            ttl_s: As for the constructor.
+            target: As for the constructor.
+            clock: As for the constructor.
+            owner: As for the constructor.
+            socket_timeout: Seconds to wait for one reply. Default
+                ``ttl_s / 3``.
+            socket_connect_timeout: Seconds to wait for the TCP connect.
+                Default ``ttl_s / 6``.
+            **client_kwargs: More keyword arguments for
+                ``redis.Redis.from_url``.
+
+        Raises:
+            MissingExtraError: redis-py is not installed.
+            ConfigError: As for the constructor.
+        """
+        _import_redis()
+        import redis
+
+        ttl = ttl_s if isinstance(ttl_s, int | float) and ttl_s > 0 else 30.0
+        client = redis.Redis.from_url(
+            url,
+            socket_timeout=ttl / 3 if socket_timeout is None else socket_timeout,
+            socket_connect_timeout=(
+                ttl / 6 if socket_connect_timeout is None else socket_connect_timeout
+            ),
+            **client_kwargs,
+        )
+        return cls(
+            client,
+            namespace=namespace,
+            ttl_s=ttl_s,
+            target=target,
+            clock=clock,
+            owner=owner,
+        )
+
     def _run(self, op: str, call: Callable[[], _T]) -> _T:
         try:
             return call()
@@ -438,11 +494,24 @@ class RedisProvider(_RedisLeases):
 
 
 class AsyncRedisProvider(_RedisLeases):
-    """Async :class:`RedisProvider` over ``redis.asyncio.Redis``.
+    """Async :class:`RedisProvider` over ``redis.asyncio``.
+
+    The provider owns its client. A ``redis.asyncio.Redis`` client belongs to
+    the event loop it first runs on, and a generator runs async providers on
+    the library's own I/O loop thread (so a blocked application loop cannot
+    stop lease renewals), so a client made on the application's loop cannot
+    be handed in. Give the URL instead, or a ``client_factory``; the client
+    is created on first use, on the loop that uses it. When the provider is
+    used from a different event loop, or in a forked child, it drops the old
+    client without closing it (its sockets belong to the old loop or the
+    parent) and creates a new one.
 
     Args:
-        client: A ``redis.asyncio.Redis`` client. ``decode_responses`` may be
-            on or off.
+        url: Redis URL, as for ``redis.asyncio.from_url``. Give exactly one
+            of ``url`` and ``client_factory``.
+        client_factory: Zero-argument callable returning a
+            ``redis.asyncio.Redis``; called on the loop that will use the
+            client. Its timeouts are its own.
         namespace: Separates independent ID spaces; must not contain ``{`` or
             ``}``.
         ttl_s: Lease length in seconds.
@@ -452,25 +521,42 @@ class AsyncRedisProvider(_RedisLeases):
             Defaults to ``"<hostname>:<pid>:<uuid4>"`` per acquire, which
             exposes the host name and process ID to anyone who can read the
             key.
+        socket_timeout: Seconds to wait for one reply (``url`` only).
+            Default ``ttl_s / 3``.
+        socket_connect_timeout: Seconds to wait for the TCP connect (``url``
+            only). Default ``ttl_s / 6``.
+        **client_kwargs: More keyword arguments for
+            ``redis.asyncio.from_url`` (``url`` only).
 
     Raises:
+        TypeError: ``url`` is a client instance, or not a str.
         MissingExtraError: redis-py is not installed.
-        ConfigError: ``namespace``, ``ttl_s``, ``target`` or ``owner`` is
-            invalid.
-        InsecureWorkerIdWarning: (warning) the client has no
-            ``socket_timeout``.
+        ConfigError: Not exactly one of ``url`` and ``client_factory``, or
+            ``namespace``, ``ttl_s``, ``target`` or ``owner`` is invalid.
     """
 
     def __init__(
         self,
-        client: redis.asyncio.Redis,
+        url: str | None = None,
         *,
+        client_factory: Callable[[], redis.asyncio.Redis] | None = None,
         namespace: str = "default",
         ttl_s: float = 30.0,
         target: SlotTarget = "combined",
         clock: Clock | None = None,
         owner: str | None = None,
+        socket_timeout: float | None = None,
+        socket_connect_timeout: float | None = None,
+        **client_kwargs: Any,
     ) -> None:
+        if url is not None and not isinstance(url, str):
+            raise TypeError(
+                "AsyncRedisProvider takes a Redis URL, not a client "
+                f"({type(url).__name__}): an async client is bound to the event "
+                "loop that uses it, and lease I/O runs on snowflakekit's own "
+                "loop thread. Pass the URL (or client_factory=), or use "
+                "RedisProvider with a sync redis.Redis client"
+            )
         super().__init__(
             namespace=namespace,
             ttl_s=ttl_s,
@@ -478,14 +564,84 @@ class AsyncRedisProvider(_RedisLeases):
             clock=clock,
             owner=owner,
         )
-        _warn_without_socket_timeout(client)
-        self.client = client
+        if (url is None) == (client_factory is None):
+            raise ConfigError("give exactly one of url or client_factory", field="url")
+        if client_factory is not None and (
+            client_kwargs
+            or socket_timeout is not None
+            or socket_connect_timeout is not None
+        ):
+            raise ConfigError(
+                "socket timeouts and client keyword arguments go with url, not "
+                "client_factory",
+                field="client_factory",
+            )
+        self.url = url
+        self._client_kwargs: dict[str, Any] = {
+            "socket_timeout": self.ttl_s / 3
+            if socket_timeout is None
+            else socket_timeout,
+            "socket_connect_timeout": self.ttl_s / 6
+            if socket_connect_timeout is None
+            else socket_connect_timeout,
+            **client_kwargs,
+        }
+        self._client_factory = client_factory
+        self._client: redis.asyncio.Redis | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+        self._client_pid = 0
+        self._acquire_script: Any = None
+        self._renew_script: Any = None
+        self._release_script: Any = None
+
+    def __repr__(self) -> str:
+        return (
+            f"AsyncRedisProvider(namespace={self.namespace!r}, "
+            f"ttl_s={self.ttl_s}, target={self.target!r})"
+        )
+
+    @property
+    def client(self) -> redis.asyncio.Redis | None:
+        """The client in use, or None before the first call."""
+        return self._client
+
+    def _connect(self) -> None:
+        """Create the client for the running loop if there is none yet.
+
+        A client made on another loop, or in the parent before a fork, is
+        dropped without closing: its connections belong to that loop or
+        process.
+        """
+        loop = asyncio.get_running_loop()
+        pid = os.getpid()
+        if (
+            self._client is not None
+            and self._client_loop is loop
+            and self._client_pid == pid
+        ):
+            return
+        if self._client_factory is not None:
+            client = self._client_factory()
+        else:
+            import redis.asyncio
+
+            assert self.url is not None
+            client = redis.asyncio.from_url(self.url, **self._client_kwargs)
         self._acquire_script = client.register_script(_ACQUIRE_LUA)
         self._renew_script = client.register_script(_RENEW_LUA)
         self._release_script = client.register_script(_RELEASE_LUA)
+        self._client = client
+        self._client_loop = loop
+        self._client_pid = pid
+
+    def _acquire_call(
+        self, *, keys: list[str], args: list[str | int]
+    ) -> Awaitable[Any]:
+        return self._acquire_script(keys=keys, args=args)  # type: ignore[no-any-return]
 
     async def _run(self, op: str, call: Callable[[], Awaitable[_T]]) -> _T:
         try:
+            self._connect()
             return await call()
         except self._redis_error as exc:
             _provider_error(op, exc)
@@ -509,8 +665,10 @@ class AsyncRedisProvider(_RedisLeases):
         reply: object = None
         for args in self._acquire_windows(capacity, owner):
             before = self.clock.monotonic()
-            call = partial(self._acquire_script, keys=[self._last_ts_key], args=args)
-            reply = await self._run("acquire", call)
+            reply = await self._run(
+                "acquire",
+                partial(self._acquire_call, keys=[self._last_ts_key], args=args),
+            )
             if reply:
                 break
         return self._acquired(reply, config, capacity, owner, before)

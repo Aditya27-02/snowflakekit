@@ -57,7 +57,7 @@ MISSING = [
         "redis",
         ["redis"],
         "from snowflakekit.providers import AsyncRedisProvider\n"
-        "AsyncRedisProvider(object())",
+        "AsyncRedisProvider('redis://localhost')",
     ),
     (
         "postgres",
@@ -191,8 +191,13 @@ async def test_async_generator_runs_on_async_redis(fake_clock: FakeClock) -> Non
     fakeredis = pytest.importorskip("fakeredis")
     from snowflakekit.providers import AsyncRedisProvider
 
-    provider = AsyncRedisProvider(fakeredis.FakeAsyncRedis(), clock=fake_clock)
+    server = fakeredis.FakeServer()
+    provider = AsyncRedisProvider(
+        client_factory=lambda: fakeredis.FakeAsyncRedis(server=server),
+        clock=fake_clock,
+    )
     async with SnowflakeGenerator(CFG, worker_ids=provider, clock=fake_clock) as gen:
         ids = await gen.anext_ids(1_000)
         ids.append(await gen.anext_id())
+        ids.append(gen.next_id())  # sync works too
     assert len(set(ids)) == len(ids)

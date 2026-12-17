@@ -70,6 +70,14 @@ async def aclient(
 
 
 @pytest.fixture
+def afactory(
+    server: fakeredis.FakeServer,
+) -> Callable[[], redis.asyncio.Redis]:
+    """client_factory for AsyncRedisProvider: a fakeredis client per call."""
+    return lambda: fakeredis.FakeAsyncRedis(server=server)
+
+
+@pytest.fixture
 def small_config() -> SnowflakeConfig:
     return SnowflakeConfig(node_bits=1, worker_bits=2, node_id=1, worker_id=2)
 
@@ -98,7 +106,7 @@ def test_conformance(
 
 @pytest.mark.parametrize("target", ["combined", "worker", "node"])
 async def test_async_conformance(
-    server: fakeredis.FakeServer,
+    afactory: Callable[[], redis.asyncio.Redis],
     aclient: redis.asyncio.Redis,
     small_config: SnowflakeConfig,
     fake_clock: FakeClock,
@@ -110,7 +118,7 @@ async def test_async_conformance(
 
     await aprovider_conformance(
         lambda: AsyncRedisProvider(
-            aclient, ttl_s=30.0, target=target, clock=fake_clock
+            client_factory=afactory, ttl_s=30.0, target=target, clock=fake_clock
         ),
         config=small_config,
         force_expire=expire,
@@ -291,9 +299,11 @@ def test_connection_errors_become_provider_error(
 
 
 async def test_async_connection_errors_become_provider_error(
-    server: fakeredis.FakeServer, aclient: redis.asyncio.Redis, fake_clock: FakeClock
+    server: fakeredis.FakeServer,
+    afactory: Callable[[], redis.asyncio.Redis],
+    fake_clock: FakeClock,
 ) -> None:
-    provider = AsyncRedisProvider(aclient, clock=fake_clock)
+    provider = AsyncRedisProvider(client_factory=afactory, clock=fake_clock)
     lease = await provider.acquire(SnowflakeConfig())
     server.connected = False
     with pytest.raises(ProviderError):
@@ -305,10 +315,12 @@ async def test_async_connection_errors_become_provider_error(
 
 
 async def test_async_renew_lost_and_full(
-    aclient: redis.asyncio.Redis, fake_clock: FakeClock
+    aclient: redis.asyncio.Redis,
+    afactory: Callable[[], redis.asyncio.Redis],
+    fake_clock: FakeClock,
 ) -> None:
     config = SnowflakeConfig(node_bits=0, worker_bits=0)
-    a = AsyncRedisProvider(aclient, target="worker", clock=fake_clock)
+    a = AsyncRedisProvider(client_factory=afactory, target="worker", clock=fake_clock)
     lease = await a.acquire(config)
     with pytest.raises(NoWorkerIdAvailableError):
         await a.acquire(config)
@@ -353,9 +365,12 @@ def test_missing_extra(client: redis.Redis, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.delitem(vars(providers), "AsyncRedisProvider", raising=False)
     module = importlib.import_module("snowflakekit.providers.redis")
     assert hasattr(providers, "RedisProvider")
-    for cls in (module.RedisProvider, module.AsyncRedisProvider):
-        with pytest.raises(MissingExtraError, match=r"snowflakekit\[redis\]"):
-            cls(client)
+    with pytest.raises(MissingExtraError, match=r"snowflakekit\[redis\]"):
+        module.RedisProvider(client)
+    with pytest.raises(MissingExtraError, match=r"snowflakekit\[redis\]"):
+        module.AsyncRedisProvider("redis://localhost")
+    with pytest.raises(MissingExtraError, match=r"snowflakekit\[redis\]"):
+        module.RedisProvider.from_url("redis://localhost")
 
 
 # -- bounded acquire scan ------------------------------------------------------
@@ -371,13 +386,19 @@ def _fill_but(client: redis.Redis, capacity: int, free: int) -> None:
 
 def _count_calls(provider: RedisProvider | AsyncRedisProvider) -> list[int]:
     calls: list[int] = []
-    script = provider._acquire_script
+    # The async provider makes its scripts with its client, on first use.
+    name = (
+        "_acquire_call"
+        if isinstance(provider, AsyncRedisProvider)
+        else "_acquire_script"
+    )
+    script = getattr(provider, name)
 
     def counting(*args: object, **kwargs: object) -> object:
         calls.append(1)
         return script(*args, **kwargs)
 
-    provider._acquire_script = counting  # type: ignore[assignment]
+    setattr(provider, name, counting)
     return calls
 
 
@@ -403,14 +424,16 @@ def test_nearly_full_sonyflake_table_finds_free_slot(
 
 
 async def test_async_nearly_full_table_finds_free_slot(
-    client: redis.Redis, aclient: redis.asyncio.Redis, fake_clock: FakeClock
+    client: redis.Redis,
+    afactory: Callable[[], redis.asyncio.Redis],
+    fake_clock: FakeClock,
 ) -> None:
     config = SnowflakeConfig(
         node_bits=6, worker_bits=6, sequence_bits=10, node_id=0, worker_id=0
     )
     capacity = slot_capacity(config, "combined")
     _fill_but(client, capacity, 7)
-    provider = AsyncRedisProvider(aclient, clock=fake_clock)
+    provider = AsyncRedisProvider(client_factory=afactory, clock=fake_clock)
     calls = _count_calls(provider)
     lease = await provider.acquire(config)
     assert lease.token.slot == 7  # type: ignore[attr-defined]
@@ -468,17 +491,14 @@ def test_integration_conformance(
 async def test_integration_async_conformance(
     real_client: redis.Redis, real_ns: str, small_config: SnowflakeConfig
 ) -> None:
-    assert REDIS_URL
-    aclient = redis.asyncio.Redis.from_url(REDIS_URL, decode_responses=True)
-    try:
-        await aprovider_conformance(
-            lambda: AsyncRedisProvider(aclient, namespace=real_ns),
-            config=small_config,
-            force_expire=deleter(real_client),
-            capacity=slot_capacity(small_config, "combined"),
-        )
-    finally:
-        await aclient.aclose()
+    url = REDIS_URL
+    assert url
+    await aprovider_conformance(
+        lambda: AsyncRedisProvider(url, namespace=real_ns, decode_responses=True),
+        config=small_config,
+        force_expire=deleter(real_client),
+        capacity=slot_capacity(small_config, "combined"),
+    )
 
 
 @pytest.mark.integration
@@ -527,8 +547,8 @@ def test_bad_owner_rejected(client: redis.Redis, owner: object) -> None:
         RedisProvider(client, owner=owner)  # type: ignore[arg-type]
 
 
-def test_async_custom_owner(aclient: redis.asyncio.Redis) -> None:
-    assert AsyncRedisProvider(aclient, owner="x").owner == "x"
+def test_async_custom_owner() -> None:
+    assert AsyncRedisProvider("redis://localhost", owner="x").owner == "x"
 
 
 def test_owner_not_in_token_repr_or_foreign_lease_error(
@@ -577,3 +597,105 @@ def test_no_warning_for_client_without_a_pool(client: redis.Redis) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         RedisProvider(Stub())  # type: ignore[arg-type]
+
+
+# -- the async provider owns its client -----------------------------------------
+
+
+def test_async_provider_refuses_a_client_instance(aclient: redis.asyncio.Redis) -> None:
+    # A client made on the app's loop cannot be used from the I/O loop thread.
+    with pytest.raises(TypeError, match=r"bound to the event loop.*Pass the URL"):
+        AsyncRedisProvider(aclient)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"url": "redis://h", "client_factory": lambda: None},
+        {"client_factory": lambda: None, "socket_timeout": 1.0},
+        {"client_factory": lambda: None, "socket_connect_timeout": 1.0},
+        {"client_factory": lambda: None, "decode_responses": True},
+    ],
+)
+def test_async_provider_needs_exactly_url_or_factory(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ConfigError):
+        AsyncRedisProvider(**kwargs)  # type: ignore[arg-type]
+
+
+async def test_async_provider_from_url_has_socket_timeouts() -> None:
+    provider = AsyncRedisProvider("redis://localhost:1/0", ttl_s=6.0)
+    assert provider.client is None  # nothing is made before first use
+    assert "AsyncRedisProvider(" in repr(provider) and "localhost" not in repr(provider)
+    provider._connect()
+    client = provider.client
+    assert client is not None
+    kwargs = client.connection_pool.connection_kwargs
+    assert kwargs["socket_timeout"] == 2.0
+    assert kwargs["socket_connect_timeout"] == 1.0
+    await client.aclose()
+
+    custom = AsyncRedisProvider(
+        "redis://localhost:1/0",
+        socket_timeout=0.5,
+        socket_connect_timeout=0.25,
+        client_name="c",
+    )
+    custom._connect()
+    assert custom.client is not None
+    kwargs = custom.client.connection_pool.connection_kwargs
+    assert (kwargs["socket_timeout"], kwargs["socket_connect_timeout"]) == (0.5, 0.25)
+    assert kwargs["client_name"] == "c"
+    await custom.client.aclose()
+
+
+def test_async_provider_makes_a_new_client_per_loop_and_after_fork(
+    afactory: Callable[[], redis.asyncio.Redis],
+    monkeypatch: pytest.MonkeyPatch,
+    fake_clock: FakeClock,
+) -> None:
+    import asyncio
+
+    made: list[redis.asyncio.Redis] = []
+
+    def factory() -> redis.asyncio.Redis:
+        made.append(afactory())
+        return made[-1]
+
+    provider = AsyncRedisProvider(client_factory=factory, clock=fake_clock)
+    config = SnowflakeConfig()
+
+    async def acquire_twice() -> None:
+        lease = await provider.acquire(config)
+        await provider.renew(lease, 1)  # same loop: same client
+
+    asyncio.run(acquire_twice())
+    assert len(made) == 1
+    asyncio.run(acquire_twice())  # a new loop: a new client
+    assert len(made) == 2
+
+    async def in_child() -> None:
+        await acquire_twice()
+        parent = os.getpid()
+        monkeypatch.setattr(os, "getpid", lambda: parent + 1)
+        await acquire_twice()  # same loop, "forked": dropped, not reused
+
+    asyncio.run(in_child())
+    assert len(made) == 4
+
+
+def test_from_url_builds_a_sync_client_with_timeouts() -> None:
+    provider = RedisProvider.from_url("redis://localhost:1/0", ttl_s=3.0, owner="o")
+    kwargs = provider.client.connection_pool.connection_kwargs
+    assert kwargs["socket_timeout"] == 1.0
+    assert kwargs["socket_connect_timeout"] == 0.5
+    assert provider.owner == "o" and provider.ttl_s == 3.0
+    custom = RedisProvider.from_url(
+        "redis://localhost:1/0",
+        socket_timeout=2,
+        socket_connect_timeout=1,
+        client_name="s",
+    )
+    kwargs = custom.client.connection_pool.connection_kwargs
+    assert (kwargs["socket_timeout"], kwargs["socket_connect_timeout"]) == (2, 1)
+    assert kwargs["client_name"] == "s"

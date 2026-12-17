@@ -14,6 +14,7 @@ The core package depends on nothing. Each integration lives behind an extra and 
 | SQLAlchemy columns | `snowflakekit[sqlalchemy]` | `snowflakekit.integrations.sqlalchemy` |
 | Django model field | `snowflakekit[django]` | `snowflakekit.integrations.django` |
 | Tortoise ORM field | `snowflakekit[tortoise]` | `snowflakekit.integrations.tortoise` |
+| Default generator registry | none | `snowflakekit` (`set_default_generator`, `new_id`) |
 
 For dependency injection with injectq or FastAPI's `Depends`, see [dependency injection](dependency-injection.md).
 
@@ -105,18 +106,47 @@ async def create_order(total: int) -> Order:
 
 `anext_id()` never blocks the event loop: a sequence wait uses `asyncio.sleep`, and a lease provider that is synchronous runs in a worker thread. `SlotProvider` is a sync provider; for an async backend use `AsyncRedisProvider` or `AsyncPostgresProvider` (see [worker IDs](worker-ids.md)). With a pre-fork server, read [clock, fork and fencing](clock-fork-fencing.md) first.
 
+## The generator registry
+
+ORM models are declared at import time. The real generator, with a lease provider such as Redis, is only created at app startup. So a field never holds a generator. It looks one up in a process-global registry each time it needs an ID.
+
+```python
+from snowflakekit import SnowflakeGenerator, new_id, set_default_generator
+
+with SnowflakeGenerator(worker_ids=3) as gen:
+    set_default_generator(gen)  # at startup, before the first insert
+    print(gen.parse(new_id()).worker_id)  # 3
+```
+
+- `set_default_generator(gen, name="default", replace=False)` registers a generator. It is set-once. A second, different open generator under the same name raises `RuntimeError`, unless you pass `replace=True`. Registering the same object again does nothing. A generator that was closed counts as not registered, so a lifespan that creates, registers and closes a generator can run again in the same process.
+- `get_generator(name="default")` returns it. With nothing registered, the name `"default"` builds one shared fallback from `SnowflakeConfig.from_env()`. Any other name raises `LookupError`.
+- `new_id()` takes no arguments, so it works as `default=` or `default_factory=` in any ORM or dataclass. `id_factory("orders")` does the same for a named generator.
+
+**The safety latch.** Once the environment fallback has handed out a generator, `set_default_generator` for `"default"` raises `RuntimeError`. IDs issued before the switch used a different worker ID. Call `set_default_generator` at startup, before the first insert. If you really want the switch, pass `replace=True`.
+
+**Named generators.** Register more than one generator with `name=`, and point a field at one with `generator="orders"`.
+
+**Tests.** `override_generator(gen)` is a context manager. While it is active, `get_generator()` returns `gen`. Overrides nest and the previous state comes back on exit. It does not close `gen`. It is process-global, not a `ContextVar`, because test clients run the app in another thread. `reset_generators()` clears everything and is meant for tests.
+
+```python
+from snowflakekit import SnowflakeGenerator, new_id, override_generator
+
+with SnowflakeGenerator(worker_ids=9) as test_gen, override_generator(test_gen):
+    assert test_gen.parse(new_id()).worker_id == 9
+```
+
+Why not a `ContextVar`? A value set in a Starlette or FastAPI lifespan is not visible in the request handlers. Fork needs nothing special, because the generator has its own fork hook.
+
 ## SQLAlchemy
 
-`snowflake_column` and `snowflake_mapped_column` return a `BigInteger` primary key whose default is `gen.next_id`. The default runs in Python at insert time, so the database needs no sequence and IDs are known before the flush.
+`snowflake_column` and `snowflake_mapped_column` return a `BigInteger` primary key. The default runs in Python at insert time, so the database needs no sequence and IDs are known before the flush. With no argument, the default looks the generator up in the registry on every insert. You can also pass a generator object or a registry name.
 
 ```python
 from sqlalchemy import String, create_engine, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
-from snowflakekit import SnowflakeGenerator
+from snowflakekit import SnowflakeGenerator, set_default_generator
 from snowflakekit.integrations.sqlalchemy import snowflake_mapped_column
-
-gen = SnowflakeGenerator(worker_ids=3)
 
 
 class Base(DeclarativeBase):
@@ -126,33 +156,50 @@ class Base(DeclarativeBase):
 class User(Base):
     __tablename__ = "users"
 
-    id: Mapped[int] = snowflake_mapped_column(gen)
+    id: Mapped[int] = snowflake_mapped_column()  # no generator yet
     name: Mapped[str] = mapped_column(String(80))
 
 
 engine = create_engine("sqlite://")
 Base.metadata.create_all(engine)
-with Session(engine) as session:
-    session.add_all([User(name="ada"), User(name="grace")])
-    session.commit()
-    ids = list(session.scalars(select(User.id).order_by(User.name)))
+
+with SnowflakeGenerator(worker_ids=3) as gen:
+    set_default_generator(gen)  # normally at app startup
+    with Session(engine) as session:
+        session.add_all([User(name="ada"), User(name="grace")])
+        session.commit()
+        ids = list(session.scalars(select(User.id).order_by(User.name)))
 assert ids == sorted(ids)
 print(ids)
 ```
 
-For classic mappings, `snowflake_column(gen)` returns a `Column`. Both raise `ConfigError` when the generator's layout is wider than 63 bits, because the IDs would not fit a signed `BIGINT`; for those layouts use `Numeric(20)` and a callable default yourself. The generator is sync (`next_id`), which is what SQLAlchemy's default hook needs, even with an async engine.
+For classic mappings, `snowflake_column()` returns a `Column`. Both raise `ConfigError` when the layout is wider than 63 bits, because the IDs would not fit a signed `BIGINT`; for those layouts use `Numeric(20)` and a callable default yourself. The generator is used through sync `next_id()`, which is what SQLAlchemy's default hook needs, even with an async engine.
 
 ## Django
 
-`SnowflakeField` is a `BigIntegerField` that fills itself on insert when the value is empty. An explicit value is kept.
+`SnowflakeField` is a `BigIntegerField` that fills itself on insert when the value is empty. An explicit value is kept. Register the generator in `AppConfig.ready()`:
+
+```python no-run
+from django.apps import AppConfig
+
+from snowflakekit import SnowflakeGenerator, set_default_generator
+from snowflakekit.providers.slots import SlotProvider
+
+
+class ShopConfig(AppConfig):
+    name = "shop"
+
+    def ready(self) -> None:
+        set_default_generator(SnowflakeGenerator(worker_ids=SlotProvider()))
+```
+
+The field takes `generator=` as a generator object, a registry name (`"orders"`), or nothing for the registry default. It is looked up on every insert. The generator and the name never appear in migrations.
 
 ```python
 import os
 
 import django
 from django.conf import settings
-
-os.environ["SNOWFLAKEKIT_WORKER_ID"] = "0"  # one distinct value per process
 
 settings.configure(  # in a real project this is your settings module
     DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
@@ -161,6 +208,7 @@ django.setup()
 
 from django.db import connection, models
 
+from snowflakekit import SnowflakeGenerator, set_default_generator
 from snowflakekit.integrations.django import SnowflakeField
 
 
@@ -175,39 +223,58 @@ class Order(models.Model):
 with connection.schema_editor() as editor:  # normally a migration
     editor.create_model(Order)
 
-order = Order.objects.create(total=5)
-print(order.id)  # filled on insert
-assert Order.objects.create(id=42, total=1).id == 42  # an explicit value is kept
+with SnowflakeGenerator(worker_ids=3) as gen:
+    set_default_generator(gen)  # normally in AppConfig.ready()
+    order = Order.objects.create(total=5)
+    assert gen.parse(order.id).worker_id == 3
+    assert Order.objects.create(id=42, total=1).id == 42  # an explicit value is kept
 ```
 
-Without an explicit `generator=`, every field shares one module-level generator built on the first insert from `SnowflakeConfig.from_env()`. **Every process needs a distinct worker ID, and the default is 0.** If no worker or node ID is set in the environment, every gunicorn or uvicorn worker issues IDs as worker 0, so IDs collide, and the first insert emits an `InsecureWorkerIdWarning`. Set `SNOWFLAKEKIT_WORKER_ID` (and the other `SNOWFLAKEKIT_*` variables) to a different value in each process, or use a lease provider: build your own generator and pass it: build your own generator and pass it:
+If you register nothing, the registry builds a fallback from `SnowflakeConfig.from_env()` on the first insert. **Every process needs a distinct worker ID, and the default is 0.** With no worker or node ID in the environment, every gunicorn or uvicorn worker issues IDs as worker 0, so IDs collide, and the first insert emits an `InsecureWorkerIdWarning`. Register a generator with a lease provider, or set `SNOWFLAKEKIT_WORKER_ID` to a different value in each process.
 
-```python no-run
-from snowflakekit import SnowflakeGenerator
-from snowflakekit.integrations.django import SnowflakeField
-from snowflakekit.providers.slots import SlotProvider
-
-generator = SnowflakeGenerator(worker_ids=SlotProvider())
-
-class Event(models.Model):
-    id = SnowflakeField(primary_key=True, generator=generator)
-```
-
-The generator never appears in migrations. An async-only provider is rejected with `TypeError`, because Django calls the field synchronously.
+The generator may use an async provider. Django calls the field synchronously, and `next_id()` handles that.
 
 ## Tortoise ORM
 
-`SnowflakeField` is a `BigIntField` with the same rules as the Django field: an explicit `generator=`, else a lazily created default from `SnowflakeConfig.from_env()`. It is never database-generated. The same multi-process rule applies: the default worker ID is 0, so set `SNOWFLAKEKIT_WORKER_ID` per process or pass a `generator=` built with a lease provider, or the first insert emits an `InsecureWorkerIdWarning`.
+`SnowflakeField` is a `BigIntField` with the same rules as the Django field: `generator=` is an object, a registry name or `None`, and it is resolved on every ID. It is never database-generated. Declare the model with no generator and register the real one in the FastAPI lifespan:
+
+```python no-run
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from tortoise import Model, fields
+from tortoise.contrib.fastapi import RegisterTortoise
+
+from snowflakekit import SnowflakeGenerator, set_default_generator
+from snowflakekit.integrations.tortoise import SnowflakeField
+from snowflakekit.providers.slots import SlotProvider
+
+
+class Order(Model):
+    id = SnowflakeField(primary_key=True)  # no generator at import time
+    total = fields.IntField()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with SnowflakeGenerator(worker_ids=SlotProvider()) as gen:
+        set_default_generator(gen)
+        async with RegisterTortoise(app, db_url="sqlite://:memory:", modules={"models": ["__main__"]}):
+            yield
+
+
+app = FastAPI(lifespan=lifespan)
+```
+
+When the lifespan ends, the generator closes and counts as not registered, so a test client can start the app again in the same process. A runnable version:
 
 ```python
 import asyncio
-import os
 
 from tortoise import Model, Tortoise, fields
 
+from snowflakekit import SnowflakeGenerator, set_default_generator
 from snowflakekit.integrations.tortoise import SnowflakeField
-
-os.environ["SNOWFLAKEKIT_WORKER_ID"] = "0"  # one distinct value per process
 
 
 class Order(Model):
@@ -219,8 +286,11 @@ async def main() -> None:
     await Tortoise.init(db_url="sqlite://:memory:", modules={"models": ["__main__"]})
     await Tortoise.generate_schemas()
     try:
-        order = await Order.create(total=5)
-        print(order.id)
+        async with SnowflakeGenerator(worker_ids=3) as gen:
+            set_default_generator(gen)
+            order = await Order.create(total=5)
+            assert gen.parse(order.id).worker_id == 3
+            print(order.id)
     finally:
         await Tortoise.close_connections()
 
@@ -228,7 +298,29 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-A layout wider than 63 bits raises `ConfigError`; an async-only provider raises `TypeError`, since the default callable is synchronous.
+If you register nothing, the fallback built from the environment is used, with the same multi-process rule: the default worker ID is 0, so register a generator or set `SNOWFLAKEKIT_WORKER_ID` per process, or the first insert emits an `InsecureWorkerIdWarning`. A layout wider than 63 bits raises `ConfigError`.
+
+## Any other ORM
+
+Use `snowflakekit.new_id` as the default factory. It reads the registry on every call.
+
+```python
+from dataclasses import dataclass, field
+
+from snowflakekit import SnowflakeGenerator, SnowflakeID, new_id, set_default_generator
+
+
+@dataclass
+class Event:
+    id: SnowflakeID = field(default_factory=new_id)
+
+
+with SnowflakeGenerator(worker_ids=2) as gen:
+    set_default_generator(gen)
+    assert gen.parse(Event().id).worker_id == 2
+```
+
+For a named generator use `id_factory("orders")`.
 
 ## pydantic-settings
 

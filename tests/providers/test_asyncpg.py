@@ -288,11 +288,16 @@ def test_bad_arguments_rejected(db: FakeDB, kw: dict[str, object]) -> None:
         make(db, **kw)
 
 
-def test_dsn_xor_pool(db: FakeDB) -> None:
+def test_dsn_required_and_pool_rejected(db: FakeDB) -> None:
     with pytest.raises(ConfigError):
         AsyncPostgresProvider()
-    with pytest.raises(ConfigError):
+    # A pool is bound to the event loop that made it: refused with a reason.
+    with pytest.raises(TypeError, match="bound to the event loop"):
         AsyncPostgresProvider("postgresql://x", pool=FakePool(db))
+    with pytest.raises(TypeError, match="not a pool"):
+        AsyncPostgresProvider(FakePool(db))  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match="str"):
+        AsyncPostgresProvider(3)  # type: ignore[arg-type]
 
 
 async def test_construction_does_no_io(db: FakeDB) -> None:
@@ -546,26 +551,13 @@ async def test_cancellation_terminates_the_connection(
     assert db.events() == ["connect", "begin", "rollback", "terminate"]
 
 
-async def test_pool_borrows_and_returns(db: FakeDB, config: SnowflakeConfig) -> None:
-    pool = FakePool(db)
-    p = AsyncPostgresProvider(pool=pool, clock=FakeClock())
-    lease = await p.acquire(config)
-    await p.renew(lease, 1)
-    await p.release(lease, 1)
-    assert "connect" not in db.events()
-    assert pool.borrowed == pool.returned == 5
-    assert db.events() == ["begin", "commit"] * 5
-
-
-async def test_pool_error_raises_provider_error(
+async def test_driver_error_raises_provider_error(
     db: FakeDB, config: SnowflakeConfig
 ) -> None:
-    pool = FakePool(db)
     db.responder = respond(insert=RuntimeError("boom"))
-    p = AsyncPostgresProvider(pool=pool)
     with pytest.raises(ProviderError):
-        await p.acquire(config)
-    assert pool.borrowed == pool.returned
+        await make(db).acquire(config)
+    assert db.events()[-1] == "terminate"
 
 
 async def test_transactions_pin_read_committed(
@@ -575,10 +567,8 @@ async def test_transactions_pin_read_committed(
     lease = await p.acquire(config)
     await p.renew(lease, 1)
     await p.release(lease, 1)
-    pool = FakePool(db)
-    await AsyncPostgresProvider(pool=pool).acquire(config)
     begins = [arg for event, arg in db.log if event == "begin"]
-    assert len(begins) == 8
+    assert len(begins) == 5
     assert set(begins) == {"read_committed"}
 
 
@@ -613,12 +603,11 @@ async def test_cancel_during_commit_frees_the_claimed_row(
 ) -> None:
     HangingCommitConn.reached = asyncio.Event()
 
-    class Pool(FakePool):
-        @asynccontextmanager
-        async def acquire(self) -> AsyncIterator[FakeConn]:
-            yield HangingCommitConn(self.db)
+    async def connect(dsn: str) -> FakeConn:
+        return HangingCommitConn(db)
 
-    p = AsyncPostgresProvider(pool=Pool(db), owner="me", create_table=False)
+    setattr(sys.modules["asyncpg"], "connect", connect)  # noqa: B010
+    p = make(db, owner="me", create_table=False)
     task = asyncio.create_task(p.acquire(config))
     await HangingCommitConn.reached.wait()
     task.cancel()
@@ -675,18 +664,6 @@ async def test_cancel_before_any_claim_does_not_touch_rows(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert "abandon" not in db.kinds()
-
-
-async def test_pool_inherited_across_fork_is_refused(
-    db: FakeDB, config: SnowflakeConfig, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pool = FakePool(db)
-    p = AsyncPostgresProvider(pool=pool)
-    parent = os.getpid()
-    monkeypatch.setattr(os, "getpid", lambda: parent + 1)
-    with pytest.raises(ProviderError, match="fork"):
-        await p.acquire(config)
-    assert pool.borrowed == 0
 
 
 async def test_dsn_provider_works_across_fork(
@@ -760,23 +737,6 @@ async def test_integration_conformance(
         force_expire=pg_force_expire(pg_table),
         capacity=slot_capacity(config, target),
     )
-
-
-@pytest.mark.integration
-@needs_postgres
-async def test_integration_conformance_with_pool(
-    pg_table: str, config: SnowflakeConfig
-) -> None:
-    import asyncpg
-
-    assert POSTGRES_URL
-    async with asyncpg.create_pool(POSTGRES_URL, min_size=1, max_size=4) as pool:
-        await aprovider_conformance(
-            lambda: AsyncPostgresProvider(pool=pool, table=pg_table),
-            config=config,
-            force_expire=pg_force_expire(pg_table),
-            capacity=slot_capacity(config, "combined"),
-        )
 
 
 @pytest.mark.integration

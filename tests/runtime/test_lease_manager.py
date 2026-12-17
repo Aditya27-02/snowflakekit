@@ -20,7 +20,9 @@ from snowflakekit.errors import (
     ProviderError,
 )
 from snowflakekit.providers.base import Lease
+from snowflakekit.runtime import _iothread
 from snowflakekit.runtime import lease as lease_mod
+from snowflakekit.runtime._iothread import SyncProviderAdapter
 from snowflakekit.runtime.clock import SystemClock
 from snowflakekit.runtime.lease import LeaseManager, make_lease_holder
 from snowflakekit.testing import FakeClock, MemoryProvider, MemoryRegistry
@@ -650,10 +652,8 @@ async def test_async_provider_path(
     provider = AsyncMemoryProvider(inner)
     errors: list[BaseException] = []
     m = _manager(provider, config, fake_clock, on_renew_failure=errors.append)
-    with pytest.raises(TypeError, match="aensure"):
-        m.ensure()
-    with pytest.raises(TypeError, match="atick"):
-        m.tick()
+    assert isinstance(m._provider, SyncProviderAdapter)  # only sync calls inside
+    assert repr(provider) in repr(m)
 
     lease = await m.aensure()
     assert m.generation == 1 and m.peek() is lease
@@ -700,39 +700,44 @@ async def test_async_lost_lease_in_atick(
     await m.aclose()
 
 
-async def test_async_heartbeat_task_lifecycle(
+async def test_async_provider_heartbeat_is_a_thread(
     registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
 ) -> None:
     provider = AsyncMemoryProvider(registry.provider(ttl_s=TTL))
     m = _manager(provider, config, fake_clock, heartbeat=True)
-    assert m._task is None
+    assert m._thread is None
     await m.aensure()
-    task = m._task
-    assert task is not None and not task.done()
+    thread = m._thread
+    assert thread is not None and thread.is_alive()
     await m.aensure()
-    assert m._task is task
+    assert m._thread is thread
     await m.aclose()
-    assert task.done()
-    assert m._task is None
+    thread.join(5)
+    assert not thread.is_alive()
+    assert m._thread is None
 
 
-async def test_async_no_heartbeat_task_when_disabled(
+async def test_async_no_heartbeat_thread_when_disabled(
     registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
 ) -> None:
     m = _manager(AsyncMemoryProvider(registry.provider(ttl_s=TTL)), config, fake_clock)
     await m.aensure()
-    assert m._task is None
+    assert m._thread is None
     await m.aclose()
 
 
-async def test_sync_close_with_async_provider_inside_loop_refuses(
+async def test_sync_calls_with_async_provider_inside_a_loop(
     registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
 ) -> None:
-    m = _manager(AsyncMemoryProvider(registry.provider(ttl_s=TTL)), config, fake_clock)
-    await m.aensure()
-    with pytest.raises(RuntimeError, match="aclose"):
-        m.close()
-    await m.aclose()
+    provider = AsyncMemoryProvider(registry.provider(ttl_s=TTL))
+    m = _manager(provider, config, fake_clock)
+    lease = m.ensure()  # blocks this loop briefly; the I/O runs elsewhere
+    fake_clock.advance(TTL / 3 * 1000)
+    m.tick()
+    assert provider.renews == 1
+    m.close()
+    assert provider.releases == 1
+    assert registry.holder(_slot(lease)) is None
 
 
 def test_sync_close_with_async_provider_outside_loop_releases(
@@ -981,67 +986,57 @@ def test_lost_lease_in_ensure_released_before_reacquire(
     m.close()
 
 
-def test_async_heartbeat_restarts_in_a_new_event_loop(
+def test_async_lease_outlives_the_event_loop_that_acquired_it(
     registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
 ) -> None:
-    provider = AsyncMemoryProvider(registry.provider(ttl_s=TTL))
-    m = LeaseManager(provider, config, fake_clock)
+    provider = _LoopBound(registry.provider(ttl_s=TTL))
+    m = LeaseManager(provider, config, fake_clock)  # type: ignore[arg-type]
+    lease = asyncio.run(m.aensure())
+    thread = m._thread
+    assert thread is not None and thread.is_alive()  # not tied to that loop
 
-    async def run() -> tuple[bool, bool]:
-        await m.aensure()
-        task = m._task
-        assert task is not None
-        return task.get_loop() is asyncio.get_running_loop(), task.done()
-
-    assert asyncio.run(run()) == (True, False)
-    first = m._task
-    assert first is not None and first.done()  # asyncio.run cancelled it
-    assert asyncio.run(run()) == (True, False)
-    assert m._task is not first
-
-    async def renew_in_loop() -> None:
-        await m.aensure()
+    async def renew_in_another_loop() -> None:
         fake_clock.advance(TTL / 3 * 1000)
-        await m.atick()  # uses a lock bound to this loop
+        await m.atick()
 
-    asyncio.run(renew_in_loop())
-    assert provider.renews == 1
-    m.close()
+    asyncio.run(renew_in_another_loop())
+    assert m.peek() is not None and m.generation == 1
+    # Every provider call ran on the library's I/O loop, whoever called.
+    assert provider.loop is _iothread.io_loop()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        m.close()
+    assert provider.released_on is provider.loop
+    assert registry.holder(_slot(lease)) is None
 
 
 class _LoopBound:
-    """Async provider whose release only works on the loop that acquired."""
+    """Async provider whose calls only work on the loop that acquired."""
 
     def __init__(self, inner: MemoryProvider) -> None:
         self.inner = inner
         self.loop: asyncio.AbstractEventLoop | None = None
         self.released_on: asyncio.AbstractEventLoop | None = None
 
+    def _check(self) -> None:
+        if asyncio.get_running_loop() is not self.loop:
+            raise RuntimeError("pool is attached to a different loop")
+
     async def acquire(self, config: SnowflakeConfig) -> Lease:
         self.loop = asyncio.get_running_loop()
         return self.inner.acquire(config)
 
     async def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:
+        self._check()
         return self.inner.renew(lease, last_timestamp_ms)
 
     async def release(self, lease: Lease, last_timestamp_ms: int) -> None:
-        if asyncio.get_running_loop() is not self.loop:
-            raise RuntimeError("pool is attached to a different loop")
+        self._check()
         self.released_on = self.loop
         self.inner.release(lease, last_timestamp_ms)
 
 
-def test_sync_close_async_provider_warns_when_release_fails(
-    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
-) -> None:
-    provider = _LoopBound(registry.provider(ttl_s=TTL))
-    m = _manager(provider, config, fake_clock)
-    asyncio.run(m.aensure())
-    with pytest.warns(RuntimeWarning, match="aclose"):
-        m.close()
-
-
-def test_sync_close_async_provider_uses_running_loop_in_other_thread(
+def test_sync_close_async_provider_from_a_loop_in_another_thread(
     registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
 ) -> None:
     provider = _LoopBound(registry.provider(ttl_s=TTL))
@@ -1051,14 +1046,14 @@ def test_sync_close_async_provider_uses_running_loop_in_other_thread(
     thread.start()
     try:
         lease = asyncio.run_coroutine_threadsafe(m.aensure(), loop).result(5)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            m.close()
-        assert provider.released_on is loop
-        assert registry.holder(_slot(lease)) is None
-    finally:
         loop.call_soon_threadsafe(loop.stop)
         thread.join(5)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            m.close()  # the acquiring loop is stopped: no matter
+        assert provider.released_on is _iothread.io_loop()
+        assert registry.holder(_slot(lease)) is None
+    finally:
         loop.close()
 
 
@@ -1522,24 +1517,23 @@ async def test_async_double_cancel_still_releases_suspect_leases(
         poisoner.release(lease, fake_clock.now_ms() + TEN_YEARS_MS)
     bad = {_slot(lease) for lease in leases}
     inner = registry.provider(ttl_s=TTL)
-    releasing = asyncio.Event()
-    blocked = asyncio.Event()
+    blocked = threading.Event()
+    gate = threading.Event()
 
     class Slow:
         async def acquire(self, c: SnowflakeConfig) -> Lease:
             lease = inner.acquire(c)
             if _slot(lease) not in bad:
-                inner.release(lease, 0)  # nothing claimed when cancelled here
                 blocked.set()
-                await asyncio.sleep(10)
+                while not gate.is_set():
+                    await asyncio.sleep(0.005)
             return lease
 
         async def renew(self, lease: Lease, ts: int) -> Lease:
             return inner.renew(lease, ts)
 
         async def release(self, lease: Lease, ts: int) -> None:
-            releasing.set()
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0.01)
             inner.release(lease, ts)
 
     m = LeaseManager(
@@ -1550,26 +1544,35 @@ async def test_async_double_cancel_still_releases_suspect_leases(
         on_suspect_floor=lambda lease, ahead: None,
     )
     task = asyncio.create_task(m.aensure())
-    await blocked.wait()
-    task.cancel()  # cancels the third acquire
-    await releasing.wait()
-    task.cancel()  # cancels the first release of the clean-up
+    assert await asyncio.to_thread(blocked.wait, 5)
+    task.cancel()  # the caller goes away; the acquire runs on
+    task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await asyncio.sleep(0.1)  # shielded releases finish in the background
+    gate.set()
+    deadline = time.monotonic() + 5
+    while m.peek() is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    # The clean lease was installed (close releases it); suspects released.
+    held = m.peek()
+    assert held is not None and _slot(held) not in bad
     assert all(registry.holder(slot) is None for slot in bad)
-    assert not lease_mod._background
+    await m.aclose()
+    assert registry.holder(_slot(held)) is None
 
 
 async def test_async_close_after_acquire_releases_the_new_lease(
     registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
 ) -> None:
     inner = registry.provider(ttl_s=TTL)
-    gate = asyncio.Event()
+    started = threading.Event()
+    gate = threading.Event()
 
     class Gated:
         async def acquire(self, c: SnowflakeConfig) -> Lease:
-            await gate.wait()
+            started.set()
+            while not gate.is_set():
+                await asyncio.sleep(0.005)
             return inner.acquire(c)
 
         async def renew(self, lease: Lease, ts: int) -> Lease:
@@ -1580,7 +1583,7 @@ async def test_async_close_after_acquire_releases_the_new_lease(
 
     m = _manager(Gated(), config, fake_clock)
     task = asyncio.create_task(m.aensure())
-    await asyncio.sleep(0)
+    assert await asyncio.to_thread(started.wait, 5)
     m._closed = True  # what close() from another thread does first
     gate.set()
     with pytest.raises(RuntimeError, match="closed"):

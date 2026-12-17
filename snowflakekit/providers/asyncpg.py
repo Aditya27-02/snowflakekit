@@ -16,8 +16,9 @@ Differences from the DB-API engine:
 - asyncpg reports affected rows in the command status (``"UPDATE 1"``,
   ``"INSERT 0 1"``), which replaces ``cursor.rowcount``.
 - Each operation is one short ``READ COMMITTED`` transaction on a
-  connection that is either opened from ``dsn`` and closed afterwards, or
-  borrowed from ``pool`` and given back.
+  connection opened from ``dsn`` and closed afterwards. No connection
+  outlives a call, so nothing is tied to one event loop or process: the
+  provider works from the library's I/O loop thread and in a forked child.
 - If an ``acquire`` is cancelled while a claim is in flight (for example
   while its ``COMMIT`` is on the wire, or while the connection closes after
   it), the claim may have committed with no lease to show for it. The
@@ -25,9 +26,6 @@ Differences from the DB-API engine:
   (compare-owner, so it never touches a row someone else holds) and
   re-raises :class:`asyncio.CancelledError`; otherwise the slot would stay
   held until its TTL ran out.
-- A pool cannot cross ``fork()``: its sockets belong to the parent. A
-  provider built on a pool refuses to run in a forked child; build a new
-  pool there, or use ``dsn``.
 
 The database clock decides expiry (``now()``); the local
 :attr:`~snowflakekit.providers.base.Lease.expires_at` is ``clock.monotonic()``
@@ -41,7 +39,6 @@ import asyncio
 import contextlib
 import dataclasses
 import math
-import os
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -73,7 +70,6 @@ if TYPE_CHECKING:
 __all__ = [
     "AsyncPostgresProvider",
     "AsyncpgConnection",
-    "AsyncpgPool",
     "to_dollar_params",
 ]
 
@@ -113,14 +109,6 @@ class AsyncpgConnection(Protocol):
 
     def terminate(self) -> None:
         """Close the connection at once, without waiting."""
-        ...
-
-
-class AsyncpgPool(Protocol):
-    """The subset of ``asyncpg.Pool`` the provider uses."""
-
-    def acquire(self) -> AbstractAsyncContextManager[AsyncpgConnection]:
-        """Borrow a connection; it goes back to the pool on exit."""
         ...
 
 
@@ -173,15 +161,15 @@ class _Statements:
 class AsyncPostgresProvider:
     """Leases worker-ID slots as rows of a Postgres table, over asyncpg.
 
-    Give exactly one of ``dsn`` (each operation opens a connection with
-    ``asyncpg.connect(dsn)`` and closes it) or ``pool`` (an ``asyncpg.Pool``;
-    each operation borrows a connection). A pool belongs to the event loop
-    that created it, so use the provider from that loop, and it cannot be
-    used in a forked child.
+    Each operation opens a connection with ``asyncpg.connect(dsn)`` and
+    closes it. A pool is not accepted: an ``asyncpg`` pool belongs to the
+    event loop that created it, and a generator runs async providers on the
+    library's own I/O loop thread (so a blocked application loop cannot stop
+    lease renewals).
 
     Args:
         dsn: libpq connection URL or DSN.
-        pool: An ``asyncpg`` pool to borrow connections from.
+        pool: Removed; passing it raises ``TypeError``.
         table: Table name (validated; it is interpolated into SQL).
         namespace: Separates independent ID spaces in one table.
         ttl_s: Lease length in seconds.
@@ -192,16 +180,17 @@ class AsyncPostgresProvider:
         clock: Clock for local deadlines.
 
     Raises:
+        TypeError: ``pool`` was given, or ``dsn`` is a pool.
         MissingExtraError: asyncpg is not installed.
-        ConfigError: Not exactly one of ``dsn``/``pool``, or an invalid table
-            name, ``ttl_s``, ``target``, ``namespace`` or ``owner``.
+        ConfigError: No ``dsn``, or an invalid ``dsn``, table name,
+            ``ttl_s``, ``target``, ``namespace`` or ``owner``.
     """
 
     def __init__(
         self,
         dsn: str | None = None,
         *,
-        pool: AsyncpgPool | None = None,
+        pool: object = None,
         table: str = "snowflakekit_workers",
         namespace: str = "default",
         ttl_s: float = 30.0,
@@ -210,13 +199,20 @@ class AsyncPostgresProvider:
         create_table: bool = True,
         clock: Clock | None = None,
     ) -> None:
+        if pool is not None or hasattr(dsn, "acquire"):
+            raise TypeError(
+                "AsyncPostgresProvider takes a dsn, not a pool: an asyncpg pool "
+                "is bound to the event loop that created it, and lease I/O runs "
+                "on snowflakekit's own loop thread. Pass the dsn, or use "
+                "PostgresProvider with a sync driver"
+            )
         try:
             import asyncpg
         except ImportError as exc:
             raise MissingExtraError("asyncpg", "asyncpg") from exc
-        if (dsn is None) == (pool is None):
-            raise ConfigError("give exactly one of dsn or pool", field="dsn")
-        if dsn is not None and not isinstance(dsn, str):
+        if dsn is None:
+            raise ConfigError("dsn is required", field="dsn")
+        if not isinstance(dsn, str):
             raise ConfigError("dsn must be a str", field="dsn")
         sql = POSTGRES.statements(table)
         if isinstance(ttl_s, bool) or not (
@@ -241,7 +237,6 @@ class AsyncPostgresProvider:
             "Callable[[str], Awaitable[AsyncpgConnection]]", asyncpg.connect
         )
         self.dsn = dsn
-        self.pool = pool
         self.table = table
         self.namespace = namespace
         self.ttl_s = float(ttl_s)
@@ -249,7 +244,6 @@ class AsyncPostgresProvider:
         self.owner = owner
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._need_table = create_table
-        self._pid = os.getpid()
 
     def __repr__(self) -> str:
         return (
@@ -445,18 +439,7 @@ class AsyncPostgresProvider:
         self, op: Callable[[AsyncpgConnection], Awaitable[_T]]
     ) -> _T:
         """Run ``op`` in one transaction; driver errors become ``ProviderError``."""
-        if self.pool is not None and os.getpid() != self._pid:
-            raise ProviderError(
-                "postgres (asyncpg): pool inherited across fork; create a new "
-                "pool in the child or pass dsn"
-            )
         try:
-            if self.pool is not None:
-                async with (
-                    self.pool.acquire() as conn,
-                    conn.transaction(isolation=_ISOLATION),
-                ):
-                    return await op(conn)
             return await self._on_own_connection(op)
         except SnowflakeError:
             raise
@@ -466,7 +449,6 @@ class AsyncPostgresProvider:
     async def _on_own_connection(
         self, op: Callable[[AsyncpgConnection], Awaitable[_T]]
     ) -> _T:
-        assert self.dsn is not None
         conn = await self._connect(self.dsn)
         try:
             async with conn.transaction(isolation=_ISOLATION):
