@@ -61,6 +61,9 @@ jobs:
     name: test (${{ matrix.os }}, py${{ matrix.python-version }})
     if: github.event_name != 'push'
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -81,7 +84,13 @@ jobs:
       # `posix`-marked tests are skipped on Windows by tests/conftest.py.
       - name: Test with coverage (ubuntu, 3.13)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
-        run: uv run pytest --cov=snowflakekit --cov-branch --cov-report=term-missing --cov-fail-under=95
+        run: uv run pytest --cov=snowflakekit --cov-branch --cov-report=term-missing --cov-report=xml --cov-fail-under=95
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        with:
+          files: coverage.xml
+          use_oidc: true
+          fail_ci_if_error: false
       - name: Test
         if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13') }}
         run: uv run pytest
