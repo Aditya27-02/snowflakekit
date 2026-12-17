@@ -503,3 +503,6 @@ website/node_modules/
 website/dist/
 website/.astro/
 !website/src/lib/
+
+# local agent worktrees
+.claude/worktrees/

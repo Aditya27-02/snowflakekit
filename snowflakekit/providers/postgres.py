@@ -20,9 +20,10 @@ when the factory is called, so this module imports without it.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
-from ..errors import MissingExtraError
+from ..errors import ConfigError, MissingExtraError
 from .sql import SqlDialect, SqlLeaseProvider
 
 if TYPE_CHECKING:
@@ -58,6 +59,8 @@ def PostgresProvider(
     owner: str | None = None,
     create_table: bool = True,
     clock: Clock | None = None,
+    connect_timeout: int | None = None,
+    statement_timeout_s: float | None = None,
 ) -> SqlLeaseProvider:
     """Return a :class:`SqlLeaseProvider` over ``psycopg.connect(conninfo)``.
 
@@ -74,23 +77,50 @@ def PostgresProvider(
             ``"<hostname>:<pid>:<uuid4>"`` per acquire.
         create_table: Create the table if it does not exist (on first use).
         clock: Clock for local deadlines.
+        connect_timeout: Whole seconds libpq waits to connect (libpq rounds
+            values below 2 up to 2). Default ``ceil(ttl_s / 6)``. Overrides
+            ``connect_timeout`` in ``conninfo``.
+        statement_timeout_s: Server-side ``statement_timeout`` in seconds,
+            sent as ``options="-c statement_timeout=<ms>"``. Default
+            ``ttl_s / 3``. This replaces any ``options`` in ``conninfo``; pass
+            ``0`` to send no timeout and set your own through ``conninfo``.
 
     Returns:
         A provider using the :data:`POSTGRES` dialect.
 
     Raises:
         MissingExtraError: psycopg is not installed (or cannot load libpq).
-        ConfigError: Invalid table name, ``ttl_s``, ``target`` or ``owner``.
+        ConfigError: Invalid table name, ``ttl_s``, ``target`` or ``owner``,
+            or a negative timeout.
     """
     try:
         import psycopg
     except ImportError as exc:
         raise MissingExtraError("postgres", "psycopg") from exc
 
-    def connect() -> DBAPIConnection:
-        return psycopg.connect(conninfo, autocommit=True)
+    for name, value in (
+        ("connect_timeout", connect_timeout),
+        ("statement_timeout_s", statement_timeout_s),
+    ):
+        if value is not None and (
+            isinstance(value, bool) or not math.isfinite(value) or value < 0
+        ):
+            raise ConfigError(f"{name} must be a finite number >= 0", field=name)
 
-    return SqlLeaseProvider(
+    def connect() -> DBAPIConnection:
+        ttl = provider.ttl_s
+        kwargs: dict[str, object] = {"autocommit": True}
+        connect_s = (
+            max(1, math.ceil(ttl / 6)) if connect_timeout is None else connect_timeout
+        )
+        if connect_s:
+            kwargs["connect_timeout"] = int(connect_s)
+        statement_s = ttl / 3 if statement_timeout_s is None else statement_timeout_s
+        if statement_s:
+            kwargs["options"] = f"-c statement_timeout={math.ceil(statement_s * 1000)}"
+        return psycopg.connect(conninfo, **kwargs)  # type: ignore[arg-type]
+
+    provider = SqlLeaseProvider(
         connect,
         dialect=POSTGRES,
         table=table,
@@ -101,3 +131,4 @@ def PostgresProvider(
         create_table=create_table,
         clock=clock,
     )
+    return provider

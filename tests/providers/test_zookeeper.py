@@ -793,3 +793,36 @@ def test_read_only_client_is_rejected(server: FakeZooKeeper) -> None:
     with pytest.raises(ConfigError) as info:
         ZooKeeperProvider(client)  # type: ignore[arg-type]
     assert info.value.field == "client"
+
+
+# -- acl (S7) and token repr (S8) -----------------------------------------------
+
+
+def test_acl_is_applied_to_every_created_znode(
+    server: FakeZooKeeper, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    acl = ["acl-sentinel"]
+    client = started(server)
+    provider = ZooKeeperProvider(client, acl=acl, clock=fake_clock)  # type: ignore[arg-type, list-item]
+    lease = provider.acquire(config)
+    provider.release(lease, 1234)
+    created = {p: a for p, a in server.acls.items()}
+    assert created  # workers, last_ts, the slot znode and its last_ts
+    assert any(p.endswith("/last_ts/" + str(lease.token.slot)) for p in created)  # type: ignore[attr-defined]
+    assert all(a == acl for a in created.values())
+
+
+def test_default_acl_is_none(
+    server: FakeZooKeeper, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    provider = ZooKeeperProvider(started(server), clock=fake_clock)  # type: ignore[arg-type]
+    provider.acquire(config)
+    assert all(a is None for a in server.acls.values())
+
+
+def test_owner_kept_out_of_lease_repr(
+    server: FakeZooKeeper, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    provider = ZooKeeperProvider(started(server), clock=fake_clock)  # type: ignore[arg-type]
+    lease = provider.acquire(config)
+    assert provider._owner not in repr(lease)

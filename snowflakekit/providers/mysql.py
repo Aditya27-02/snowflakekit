@@ -35,9 +35,9 @@ Without it a renew that changes nothing reports 0 rows and the engine raises
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from ..errors import MissingExtraError
+from ..errors import ConfigError, MissingExtraError
 from .sql import DBAPIConnection, SqlDialect, SqlLeaseProvider
 
 if TYPE_CHECKING:
@@ -80,6 +80,11 @@ def MySQLProvider(
     owner: str | None = None,
     create_table: bool = True,
     clock: Clock | None = None,
+    ssl: Any = None,
+    connect_timeout: float | None = None,
+    read_timeout: float | None = None,
+    write_timeout: float | None = None,
+    **connect_kwargs: Any,
 ) -> SqlLeaseProvider:
     """Return a :class:`SqlLeaseProvider` over PyMySQL connections.
 
@@ -99,6 +104,21 @@ def MySQLProvider(
         owner: Owner token stored in the row; unique per holder.
         create_table: Create the table if it does not exist (on first use).
         clock: Clock for local deadlines.
+        ssl: TLS settings passed to ``pymysql.connect(ssl=...)``: a dict
+            such as ``{"ca": "/path/ca.pem"}`` or an ``ssl.SSLContext``.
+            ``None`` connects without TLS unless ``connect_kwargs`` say
+            otherwise.
+        connect_timeout: Seconds to wait for the TCP connect. Default
+            ``ttl_s / 6``.
+        read_timeout: Seconds to wait for a reply to one statement. Default
+            ``ttl_s / 3``. A renewal that takes longer than the renew
+            interval is useless, so a hung server must not hold the caller
+            for longer.
+        write_timeout: Seconds to wait to send one statement. Default
+            ``ttl_s / 3``.
+        **connect_kwargs: Passed to ``pymysql.connect`` unchanged (for
+            example ``ssl_ca``, ``charset``, ``unix_socket``). ``client_flag``
+            is OR-ed with ``CLIENT.FOUND_ROWS``; ``autocommit`` cannot be set.
 
     Returns:
         A provider using the :data:`MYSQL` dialect.
@@ -106,7 +126,8 @@ def MySQLProvider(
     Raises:
         MissingExtraError: PyMySQL is not installed.
         ConfigError: Invalid table name, ``ttl_s``, ``target``, or a
-            ``namespace`` or ``owner`` longer than 255 characters.
+            ``namespace`` or ``owner`` longer than 255 characters, or
+            ``autocommit`` in ``connect_kwargs``.
     """
     try:
         import pymysql
@@ -114,19 +135,39 @@ def MySQLProvider(
     except ImportError as exc:
         raise MissingExtraError("mysql", "PyMySQL") from exc
 
-    def connect() -> DBAPIConnection:
-        conn: DBAPIConnection = pymysql.connect(
-            host=host,
-            user=user,
-            password=password,
-            database=database,
-            port=port,
-            autocommit=False,
-            client_flag=CLIENT.FOUND_ROWS,
+    if "autocommit" in connect_kwargs:
+        raise ConfigError(
+            "autocommit is fixed to False: the engine ends each transaction "
+            "with commit()",
+            field="autocommit",
         )
+    extra_flags = connect_kwargs.pop("client_flag", 0)
+    try:
+        extra_flags = int(extra_flags)
+    except (TypeError, ValueError):
+        raise ConfigError("client_flag must be an int", field="client_flag") from None
+
+    def connect() -> DBAPIConnection:
+        ttl = provider.ttl_s
+        kwargs: dict[str, Any] = {
+            **connect_kwargs,
+            "host": host,
+            "user": user,
+            "password": password,
+            "database": database,
+            "port": port,
+            "connect_timeout": ttl / 6 if connect_timeout is None else connect_timeout,
+            "read_timeout": ttl / 3 if read_timeout is None else read_timeout,
+            "write_timeout": ttl / 3 if write_timeout is None else write_timeout,
+            "autocommit": False,
+            "client_flag": extra_flags | CLIENT.FOUND_ROWS,
+        }
+        if ssl is not None:
+            kwargs["ssl"] = ssl
+        conn: DBAPIConnection = pymysql.connect(**kwargs)
         return conn
 
-    return SqlLeaseProvider(
+    provider = SqlLeaseProvider(
         connect,
         dialect=MYSQL,
         table=table,
@@ -137,3 +178,4 @@ def MySQLProvider(
         create_table=create_table,
         clock=clock,
     )
+    return provider

@@ -18,6 +18,7 @@ import redis.asyncio
 from snowflakekit import SnowflakeConfig
 from snowflakekit.errors import (
     ConfigError,
+    InsecureWorkerIdWarning,
     LeaseLostError,
     MissingExtraError,
     NoWorkerIdAvailableError,
@@ -497,3 +498,82 @@ def test_integration_real_ttl_expiry(real_client: redis.Redis, real_ns: str) -> 
     assert taken.last_timestamp_ms == 42
     with pytest.raises(LeaseLostError):
         a.renew(lease, 43)
+
+
+# -- owner and timeouts (S4, S8) -------------------------------------------------
+
+
+def test_custom_owner_is_the_slot_value(
+    client: redis.Redis, small_config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    p = RedisProvider(client, owner="svc-a", clock=fake_clock)
+    lease = p.acquire(small_config)
+    assert client.get(slot_key(lease.token.slot)) == b"svc-a"  # type: ignore[attr-defined]
+    p.renew(lease, 1)  # owner survives a renew round trip
+
+
+def test_default_owner_has_hostname_pid_uuid(
+    client: redis.Redis, small_config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    lease = RedisProvider(client, clock=fake_clock).acquire(small_config)
+    value = client.get(slot_key(lease.token.slot))  # type: ignore[attr-defined]
+    assert value is not None
+    assert value.decode().split(":")[-2] == str(os.getpid())
+
+
+@pytest.mark.parametrize("owner", ["", 5])
+def test_bad_owner_rejected(client: redis.Redis, owner: object) -> None:
+    with pytest.raises(ConfigError):
+        RedisProvider(client, owner=owner)  # type: ignore[arg-type]
+
+
+def test_async_custom_owner(aclient: redis.asyncio.Redis) -> None:
+    assert AsyncRedisProvider(aclient, owner="x").owner == "x"
+
+
+def test_owner_not_in_token_repr_or_foreign_lease_error(
+    client: redis.Redis, small_config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    p = RedisProvider(client, owner="secret-host:42", clock=fake_clock)
+    lease = p.acquire(small_config)
+    assert "secret-host" not in repr(lease)
+    foreign = Lease(
+        0,
+        0,
+        0.0,
+        1.0,
+        None,
+        token=lease.token.__class__(  # type: ignore[attr-defined]
+            "other", 0, "secret-host:42"
+        ),
+    )
+    with pytest.raises(TypeError) as ei:
+        p.renew(foreign, 1)
+    assert "secret-host" not in str(ei.value)
+
+
+def test_warns_when_client_has_no_socket_timeout() -> None:
+    c = redis.Redis(socket_timeout=None)
+    with pytest.warns(InsecureWorkerIdWarning, match="socket_timeout"):
+        RedisProvider(c)
+
+
+def test_no_warning_with_socket_timeout() -> None:
+    import warnings
+
+    c = redis.Redis(socket_timeout=2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        RedisProvider(c)
+
+
+def test_no_warning_for_client_without_a_pool(client: redis.Redis) -> None:
+    import warnings
+
+    class Stub:
+        def register_script(self, script: str) -> object:
+            return client.register_script(script)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        RedisProvider(Stub())  # type: ignore[arg-type]

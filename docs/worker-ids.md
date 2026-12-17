@@ -172,6 +172,18 @@ pg = PostgresProvider("postgresql://app:secret@db:5432/app", ttl_s=30)
 my = MySQLProvider(host="db", user="app", password="secret", database="app")
 ```
 
+
+Both factories set timeouts so a hung database cannot hold a renewal for longer than it is useful. `MySQLProvider` passes `connect_timeout` (default `ttl_s / 6`) and `read_timeout` and `write_timeout` (default `ttl_s / 3`) to PyMySQL. `PostgresProvider` passes `connect_timeout` (whole seconds, default `ceil(ttl_s / 6)`) and a server-side `statement_timeout` (`statement_timeout_s`, default `ttl_s / 3`, sent as the `options` connection parameter, which replaces an `options` already in your connection string). Pass your own values, or `0` on Postgres to send none.
+
+`MySQLProvider` takes `ssl=` (a dict such as `{"ca": "/etc/ssl/ca.pem"}` or an `ssl.SSLContext`) and forwards any other keyword argument (`ssl_ca`, `charset`, `unix_socket`, ...) to `pymysql.connect`. It still forces `autocommit=False` (setting it raises `ConfigError`) and ORs `CLIENT.FOUND_ROWS` into any `client_flag` you pass. For Postgres put TLS settings in the connection string (`sslmode=verify-full`).
+
+```python no-run
+my = MySQLProvider(
+    host="db", user="app", password="secret", database="app",
+    ssl={"ca": "/etc/ssl/ca.pem"}, read_timeout=5,
+)
+```
+
 Install: `pip install 'snowflakekit[postgres]'` (psycopg 3) or `pip install 'snowflakekit[mysql]'` (PyMySQL). SQLite needs no extra.
 
 Limits: every acquire, renew and release opens a connection, so size your connection limit for one connection per generator every `ttl_s / 3` seconds. MySQL needs matched-row counts; `MySQLProvider` sets `CLIENT.FOUND_ROWS` and compares against `UTC_TIMESTAMP(6)`, so session time zones do not matter. If you build `SqlLeaseProvider(connect, dialect=MYSQL)` by hand you must set that flag yourself. The table name is validated and interpolated; every value is a bound parameter.
@@ -206,7 +218,7 @@ async_gen = SnowflakeGenerator(
 )
 ```
 
-Install: `pip install 'snowflakekit[redis]'`. Limits: namespaces must not contain `{` or `}` (they are Redis Cluster hash tags, which keep all keys of a namespace on one node). When the table is nearly full an acquire costs O(capacity) inside Redis. Redis is not a consensus system: a failover to a replica that missed the write, or an operator deleting a key, can free a slot while its holder still believes it owns it (see the residual window in [clock, fork and fencing](clock-fork-fencing.md)). Known limits:
+Install: `pip install 'snowflakekit[redis]'`. Create the client with `socket_timeout` and `socket_connect_timeout` well below `ttl_s` (for example `ttl_s / 6`); redis-py before 8 has no socket timeout by default, and the provider emits `InsecureWorkerIdWarning` when it can see that the client has none. The owner token is stored as the slot key's value; the default is `"<hostname>:<pid>:<uuid4>"`, so anyone who can read the key learns the host and process. Pass `owner=` to use your own token (unique per holder). Limits: namespaces must not contain `{` or `}` (they are Redis Cluster hash tags, which keep all keys of a namespace on one node). When the table is nearly full an acquire costs O(capacity) inside Redis. Redis is not a consensus system: a failover to a replica that missed the write, or an operator deleting a key, can free a slot while its holder still believes it owns it (see the residual window in [clock, fork and fencing](clock-fork-fencing.md)). Known limits:
 
 - Redis decides expiry on its own clock. A server clock step forward (or a large `TIME` jump after a restart) can expire keys early; keep the Redis host on NTP with slewing.
 - Dragonfly runs the scripts only with `--default_lua_flags=allow-undeclared-keys`, because the acquire script touches slot keys it builds itself.
@@ -227,7 +239,7 @@ client.start()
 gen = SnowflakeGenerator(SnowflakeConfig(), worker_ids=ZooKeeperProvider(client))
 ```
 
-Install: `pip install 'snowflakekit[zookeeper]'`. Limits: use one provider per client (one client is one session). The server clamps the requested session timeout to its `maxSessionTimeout` (40 s by default) and kazoo does not report the negotiated value, so the provider takes `ttl_s = min(client timeout, max_session_timeout_s)`. If your server's `maxSessionTimeout` is not 40 s, pass it as `max_session_timeout_s=`; keep the server's value at or above the client timeout. A client timeout above `max_session_timeout_s` gets `InsecureWorkerIdWarning`. Read-only clients (`KazooClient(read_only=True)`) are rejected with `ConfigError`, since a read-only server cannot create the ephemeral znodes. Beyond the time deadline, the provider also stops IDs the moment the connection is suspended or the session is lost.
+Install: `pip install 'snowflakekit[zookeeper]'`. Pass `acl=` (a list of kazoo `ACL` objects, for example `[make_digest_acl("ids", "secret", all=True)]`) to apply it to every znode the provider creates; with `None` the znodes get the client's default ACL, which is open unless the client sets `default_acl`. Parents that already exist keep their ACL. Limits: use one provider per client (one client is one session). The server clamps the requested session timeout to its `maxSessionTimeout` (40 s by default) and kazoo does not report the negotiated value, so the provider takes `ttl_s = min(client timeout, max_session_timeout_s)`. If your server's `maxSessionTimeout` is not 40 s, pass it as `max_session_timeout_s=`; keep the server's value at or above the client timeout. A client timeout above `max_session_timeout_s` gets `InsecureWorkerIdWarning`. Read-only clients (`KazooClient(read_only=True)`) are rejected with `ConfigError`, since a read-only server cannot create the ephemeral znodes. Beyond the time deadline, the provider also stops IDs the moment the connection is suspended or the session is lost.
 
 ### `EtcdProvider`
 
@@ -243,11 +255,34 @@ client = Etcd3Client(host="etcd", port=2379)
 gen = SnowflakeGenerator(SnowflakeConfig(), worker_ids=EtcdProvider(client, ttl_s=30))
 ```
 
-Install: `pip install 'snowflakekit[etcd]'`. Limits: it uses the HTTP gateway through `etcd3gw`. The etcd lease is `ceil(ttl_s)` seconds (at least 1), while the local deadline uses `ttl_s`, so the local side is never later than the server's.
+Install: `pip install 'snowflakekit[etcd]'`. Create the client with a request `timeout` (`Etcd3Client(..., timeout=...)`) well below `ttl_s`; a client without one waits on a hung server. The worker key's value is the owner token, `"<hostname>:<pid>:<uuid4>"` by default (visible to anyone who can read the prefix); pass `owner=` to replace it. Limits: it uses the HTTP gateway through `etcd3gw`. The etcd lease is `ceil(ttl_s)` seconds (at least 1), while the local deadline uses `ttl_s`, so the local side is never later than the server's.
 
 ### Capacity
 
 A lease provider can hold only as many generators as it has slots. With the default layout, `target="worker"` gives 32 slots, `target="node"` 32, and `"combined"` 1024. When all are taken, `acquire` raises `NoWorkerIdAvailableError`. Slots are returned on `close()`, or after the TTL if the process died. A restart within the TTL may therefore briefly get a different slot than before; that is fine, because the next holder inherits the last timestamp of whichever slot it gets.
+
+### Timeouts for ready-made clients
+
+`RedisProvider`, `EtcdProvider` and `ZooKeeperProvider` use a client you build, so the client owns the timeouts. A renewal slower than the renew interval (`ttl_s / 3`) is useless, and a call with no timeout can block the heartbeat, and with it every `ensure()` once the lease is fenced, until the TCP stack gives up.
+
+| Backend | Set | Suggested value |
+| --- | --- | --- |
+| Redis | `socket_timeout`, `socket_connect_timeout` | at most `ttl_s / 6` |
+| etcd (`etcd3gw`) | `Etcd3Client(timeout=...)` | at most `ttl_s / 6` |
+| ZooKeeper (`kazoo`) | `KazooClient(timeout=...)` is the session timeout and the lease TTL; `connection_retry` and `command_retry` should have a bounded `max_delay` and `deadline` | session timeout of at least 10 s |
+
+## Trust model
+
+The lease backend is the source of truth for who owns which worker ID. Anyone who can write to the namespace can delete or overwrite a slot (two holders of one slot, so duplicate IDs) or raise a stored `last_ts` (the slot's next timestamps then jump ahead, or the generator refuses to start). Treat the namespace like a signing key's store:
+
+- Make the lease backend writable only by the services that generate IDs. Give each ID space its own namespace, database, key prefix or znode root, and do not share it with application data.
+- Read access also tells an attacker which hosts and processes hold slots, because the default owner token is `"<hostname>:<pid>:<uuid4>"`. Pass `owner=` where you do not want that. The providers keep owner tokens out of their exception messages and the token out of `repr(lease)`.
+- Minimal permissions per backend:
+  - **PostgreSQL / MySQL:** a dedicated role with `SELECT, INSERT, UPDATE` on the lease table only. With `create_table=True` the role also needs `CREATE` once; create the table as an admin and run the services with `create_table=False`.
+  - **Redis:** an ACL user limited to the namespace's keys and the commands the scripts run, for example `ACL SETUSER ids on >secret '~{snowflakekit:orders}:*' -@all +evalsha +eval +script\|load +get +set +del +pexpire +hget +hset`. The scripts use `SET`, `GET`, `DEL`, `PEXPIRE`, `HGET` and `HSET`. Check a new ACL with `ACL LOG` before relying on it, and use TLS and a password.
+  - **ZooKeeper:** pass `acl=` and authenticate the client (`KazooClient(auth_data=[("digest", "ids:secret")])`) so only that identity can create and write the namespace's znodes; give other identities read-only access or none.
+  - **etcd:** enable authentication and a role with read and write permission on the key prefix only (`etcdctl role grant-permission ids --prefix=true readwrite /snowflakekit/`).
+- Encrypt the connection (TLS) when the backend is not on a private link; the owner token and the timestamps travel in the clear otherwise.
 
 ## Combining providers
 

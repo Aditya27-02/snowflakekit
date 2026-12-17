@@ -162,6 +162,27 @@ def post_fork(server, worker):
 
 `close()` and `aclose()` release the lease and store the last timestamp so the next holder starts immediately instead of waiting for the TTL. An `atexit` hook releases leases of generators you forgot to close, best effort and only in the process that acquired them. `SIGKILL`, a crash or a power loss skip it, which is what the TTL is for.
 
+## Threads and throughput
+
+One generator holds one lock, so threads that share it take turns. Measured on a 12-core Linux machine, 400,000 `next_id()` calls split over the threads (best of 3, cost per ID in wall time, 18 sequence bits):
+
+| Build | Mode | 1 thread | 8 threads |
+| --- | --- | --- | --- |
+| CPython 3.13 (GIL) | one shared generator, `next_id()` | 530 ns | 558 ns |
+| CPython 3.13 (GIL) | one generator per thread | 509 ns | 541 ns |
+| CPython 3.13 (GIL) | shared, `next_ids(4096)` blocks | 12 ns | 14 ns |
+| CPython 3.14t (free-threaded) | one shared generator, `next_id()` | 545 ns | 1848 ns |
+| CPython 3.14t (free-threaded) | one generator per thread | 532 ns | 132 ns |
+| CPython 3.14t (free-threaded) | shared, `next_ids(4096)` blocks | 14 ns | 11 ns |
+
+What follows from that:
+
+- Under the GIL, threads do not make ID generation faster: eight threads cost the same per ID as one. That is expected, and not worth working around.
+- On a free-threaded build, threads that hit one generator contend on its lock and get slower (3.4 times per ID here). Give each thread a block with `next_ids(n)` (one lock acquisition per block), or give each thread its own generator with a distinct worker ID (for example one lease per thread, or `worker_id=base + i`). The second layout scaled to 132 ns per ID on 8 threads.
+- Do not do the second without distinct worker IDs: two generators with the same node and worker ID produce duplicate IDs.
+
+The numbers are from one machine and one run of `3.14.8t`; CI tests 3.14t for correctness but does not benchmark it, so treat them as a guide and re-measure on your hardware.
+
 ## Quick reference
 
 | Error | When |

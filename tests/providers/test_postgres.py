@@ -319,7 +319,15 @@ def test_factory_connects_with_autocommit(
     assert calls == []  # connects lazily
     lease = p.acquire(config)
     assert lease.expires_at == clock.monotonic() + 5.0
-    expected = ("postgresql://u:p@h/db", {"autocommit": True})
+    expected = (
+        "postgresql://u:p@h/db",
+        # ttl_s=5: connect ceil(5/6)=1 s, statement 5/3 s = 1667 ms.
+        {
+            "autocommit": True,
+            "connect_timeout": 1,
+            "options": "-c statement_timeout=1667",
+        },
+    )
     assert calls
     assert all(c == expected for c in calls)
     assert db.events().count("connect") == len(calls)
@@ -478,3 +486,39 @@ def test_integration_bits32_max_id_fits_integer_column(pg_table: str) -> None:
         conn.execute(f"INSERT INTO {pg_table} VALUES (%s)", (biggest,))
         row = conn.execute(f"SELECT id FROM {pg_table}").fetchone()
     assert row == (2**31 - 1,)
+
+
+def test_factory_timeout_defaults_scale_with_ttl(
+    fake_psycopg: tuple[RecordingDB, list[object]], config: SnowflakeConfig
+) -> None:
+    _, calls = fake_psycopg
+    PostgresProvider("postgresql://h/db", ttl_s=60.0).acquire(config)
+    _, kw = calls[0]  # type: ignore[misc]
+    assert kw["connect_timeout"] == 10
+    assert kw["options"] == "-c statement_timeout=20000"
+
+
+def test_factory_explicit_timeouts_and_opt_out(
+    fake_psycopg: tuple[RecordingDB, list[object]], config: SnowflakeConfig
+) -> None:
+    _, calls = fake_psycopg
+    PostgresProvider(
+        "postgresql://h/db", connect_timeout=3, statement_timeout_s=0.5
+    ).acquire(config)
+    PostgresProvider(
+        "postgresql://h/db", connect_timeout=0, statement_timeout_s=0
+    ).acquire(config)
+    assert calls[0][1] == {  # type: ignore[index]
+        "autocommit": True,
+        "connect_timeout": 3,
+        "options": "-c statement_timeout=500",
+    }
+    assert calls[-1][1] == {"autocommit": True}  # type: ignore[index]
+
+
+@pytest.mark.parametrize("name", ["connect_timeout", "statement_timeout_s"])
+def test_factory_rejects_negative_timeout(
+    fake_psycopg: tuple[RecordingDB, list[object]], name: str
+) -> None:
+    with pytest.raises(ConfigError):
+        PostgresProvider("postgresql://h/db", **{name: -1})  # type: ignore[arg-type]

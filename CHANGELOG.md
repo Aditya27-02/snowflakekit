@@ -37,6 +37,10 @@ The default layout is now Twitter-style 41/5/5/12 bits, signed, with the same ep
 - New `Codec.decode(text, strict=True)` accepts only the exact output of `encode` (no extra leading zeros, no other case, no base32 aliases); use it when the text is a cache or uniqueness key. See `docs/encodings.md`.
 - Faster codecs: hex and decimal use the builtins, base36 and base32 decode with `int(text, base)`, base62 and base58 divide in chunks. Output and error positions are unchanged.
 - Benchmarks: new leased-path row in `benchmarks/compare.py` and codec and leased cases in `benchmarks/test_regression.py`.
+- Providers: `MySQLProvider` and `PostgresProvider` set connect, read/write and statement timeouts by default (fractions of `ttl_s`) and accept overrides. `MySQLProvider` accepts `ssl=` and passes other keyword arguments to `pymysql.connect` (it still forces `autocommit=False` and `CLIENT.FOUND_ROWS`). `RedisProvider` warns (`InsecureWorkerIdWarning`) when the client has no socket timeout.
+- Providers: `ZooKeeperProvider(acl=...)` applies an ACL to every znode it creates; `RedisProvider`, `AsyncRedisProvider` and `EtcdProvider` accept `owner=`. Owner tokens are left out of `repr(lease)` and of the "not issued by" errors.
+- Docs: trust model (backend access, minimal permissions per backend, `SECURITY.md`), required client timeouts, and thread scaling with 3.14t numbers.
+- CI: every GitHub Action is pinned to a commit SHA, Dependabot covers actions and `uv`, and a `pip-audit` job checks the locked dependencies.
 - License changed from MIT to Apache-2.0; 0.1.x releases remain MIT.
 - Default layout is Twitter-style 41/5/5/12, signed, with the same epoch value; Python >=3.11; env prefix `SNOWFLAKEKIT_`.
 - `generate()` is replaced by `next_id()` / `anext_id()`.

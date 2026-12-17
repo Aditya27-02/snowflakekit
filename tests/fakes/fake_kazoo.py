@@ -55,6 +55,8 @@ class FakeZooKeeper:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.nodes: dict[str, _Node] = {"/": _Node(b"", 0, 0, 0, 0)}
+        # ACL each znode was created with (None: the client default).
+        self.acls: dict[str, object] = {}
         self._zxid = itertools.count(1)
         self._session_ids = itertools.count(0x1000)
 
@@ -170,7 +172,7 @@ class FakeKazooClient:
             raise ConnectionLoss()
         return self._session_id
 
-    def ensure_path(self, path: str) -> bool:
+    def ensure_path(self, path: str, acl: object = None) -> bool:
         self._check()
         with self.server.lock:
             parts = [p for p in path.split("/") if p]
@@ -180,6 +182,7 @@ class FakeKazooClient:
                 if cur not in self.server.nodes:
                     zxid = self.server.next_zxid()
                     self.server.nodes[cur] = _Node(b"", 0, 0, zxid, zxid)
+                    self.server.acls[cur] = acl
         return True
 
     def create(
@@ -204,11 +207,12 @@ class FakeKazooClient:
             if parent not in self.server.nodes:
                 if not makepath:
                     raise NoNodeError()
-                self.ensure_path(parent)
+                self.ensure_path(parent, acl)
             zxid = self.server.next_zxid()
             self.server.nodes[path] = _Node(
                 value, 0, session if ephemeral else 0, zxid, zxid
             )
+            self.server.acls[path] = acl
             if include_data:
                 return path, self.server.stat(path)
             return path

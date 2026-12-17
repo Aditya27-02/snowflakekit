@@ -70,7 +70,7 @@ import socket
 import threading
 import uuid
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from types import ModuleType
 from typing import TYPE_CHECKING
 
@@ -88,6 +88,7 @@ from .base import Lease, SlotTarget, slot_capacity, split_slot
 if TYPE_CHECKING:
     from kazoo.client import KazooClient
     from kazoo.protocol.states import ZnodeStat
+    from kazoo.security import ACL
 
     from ..core.config import SnowflakeConfig
     from ..runtime.clock import Clock
@@ -112,7 +113,7 @@ class _ZkToken:
     slot: int
     session_id: int
     lost_epoch: int
-    owner: str
+    owner: str = dataclasses.field(repr=False)
 
 
 def _import_kazoo() -> tuple[ModuleType, type[BaseException], object]:
@@ -142,6 +143,12 @@ class ZooKeeperProvider:
         max_session_timeout_s: The server's ``maxSessionTimeout`` in seconds.
             Lease deadlines use ``min(client timeout, this)``, since the
             server never grants a longer session.
+        acl: ACL applied to every znode the provider creates (``root``,
+            the ``workers`` and ``last_ts`` parents, the slot znodes and the
+            ``last_ts`` znodes), for example
+            ``[make_digest_acl("ids", "secret", all=True)]``. ``None`` uses the
+            client's default ACL, which is open unless the client sets one.
+            Parents that already exist keep the ACL they have.
 
     Raises:
         MissingExtraError: kazoo is not installed.
@@ -158,6 +165,7 @@ class ZooKeeperProvider:
         target: SlotTarget = "combined",
         clock: Clock | None = None,
         max_session_timeout_s: float = _DEFAULT_MAX_SESSION_TIMEOUT_S,
+        acl: Sequence[ACL] | None = None,
     ) -> None:
         exceptions, timeout_error, states = _import_kazoo()
         if getattr(client, "read_only", False) is True:
@@ -192,6 +200,7 @@ class ZooKeeperProvider:
             raise ConfigError(
                 f"target must be one of {_TARGETS}, got {target!r}", field="target"
             )
+        self._acl = list(acl) if acl is not None else None
         self.root = root
         self.namespace = namespace
         self.target: SlotTarget = target
@@ -343,6 +352,7 @@ class ZooKeeperProvider:
                 _, stat = self._client.create(
                     path,
                     self._owner.encode(),
+                    acl=self._acl,
                     ephemeral=True,
                     include_data=True,
                 )
@@ -480,8 +490,8 @@ class ZooKeeperProvider:
     def _ensure_paths(self) -> None:
         if self._paths_ready:
             return
-        self._client.ensure_path(self._workers)
-        self._client.ensure_path(self._last_ts)
+        self._client.ensure_path(self._workers, acl=self._acl)
+        self._client.ensure_path(self._last_ts, acl=self._acl)
         self._paths_ready = True
 
     def _taken_slots(self) -> set[int]:
@@ -512,7 +522,7 @@ class ZooKeeperProvider:
                 data, stat = self._client.get(path)
             except self._kz.NoNodeError:
                 try:
-                    self._client.create(path, value, makepath=True)
+                    self._client.create(path, value, acl=self._acl, makepath=True)
                 except self._kz.NodeExistsError:
                     continue
                 return
@@ -543,7 +553,8 @@ class ZooKeeperProvider:
         token = lease.token
         if not isinstance(token, _ZkToken):
             raise TypeError(
-                f"lease was not issued by a ZooKeeperProvider (token={token!r})"
+                "lease was not issued by a ZooKeeperProvider "
+                f"(token type {type(token).__name__})"
             )
         return token
 

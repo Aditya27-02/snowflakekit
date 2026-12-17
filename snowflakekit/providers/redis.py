@@ -40,13 +40,15 @@ import os
 import random
 import socket
 import uuid
+import warnings
 from collections.abc import Awaitable, Callable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, NoReturn, TypeVar
 
 from ..errors import (
     ConfigError,
+    InsecureWorkerIdWarning,
     LeaseLostError,
     MissingExtraError,
     NoWorkerIdAvailableError,
@@ -134,11 +136,35 @@ class _RedisToken:
 
     namespace: str
     slot: int
-    owner: str
+    owner: str = field(repr=False)
 
 
 def _default_owner() -> str:
     return f"{socket.gethostname()[:64]}:{os.getpid()}:{uuid.uuid4()}"
+
+
+def _warn_without_socket_timeout(client: object) -> None:
+    """Warn when ``client`` provably has no socket timeout.
+
+    Reads ``client.connection_pool.connection_kwargs``; a client without that
+    shape (a cluster client, a stub) is left alone. redis-py before 8 defaults
+    ``socket_timeout`` to ``None``, which lets a hung server block a lease
+    call forever.
+    """
+    pool = getattr(client, "connection_pool", None)
+    kwargs = getattr(pool, "connection_kwargs", None)
+    if (
+        isinstance(kwargs, dict)
+        and "socket_timeout" in kwargs
+        and kwargs["socket_timeout"] is None
+    ):
+        warnings.warn(
+            "the Redis client has no socket_timeout, so a hung server blocks "
+            "lease renewals indefinitely; create it with socket_timeout and "
+            "socket_connect_timeout well below ttl_s",
+            InsecureWorkerIdWarning,
+            stacklevel=3,
+        )
 
 
 def _import_redis() -> type[Exception]:
@@ -170,8 +196,12 @@ class _RedisLeases:
         ttl_s: float,
         target: SlotTarget,
         clock: Clock | None,
+        owner: str | None = None,
     ) -> None:
         self._redis_error = _import_redis()
+        if owner is not None and (not isinstance(owner, str) or not owner):
+            raise ConfigError("owner must be a non-empty str", field="owner")
+        self.owner = owner
         if not isinstance(namespace, str) or not namespace:
             raise ConfigError("namespace must be a non-empty str", field="namespace")
         if "{" in namespace or "}" in namespace:
@@ -201,6 +231,9 @@ class _RedisLeases:
         self._last_ts_key = f"{tag}:last_ts"
         # Round up so Redis never expires the key before the local deadline.
         self._ttl_ms = max(1, math.ceil(self.ttl_s * 1000))
+
+    def _new_owner(self) -> str:
+        return self.owner if self.owner is not None else _default_owner()
 
     def _slot_key(self, slot: int) -> str:
         return f"{self._slot_prefix}{slot}"
@@ -257,8 +290,8 @@ class _RedisLeases:
         token = lease.token
         if not isinstance(token, _RedisToken) or token.namespace != self.namespace:
             raise TypeError(
-                f"lease {lease!r} was not issued by a Redis provider for "
-                f"namespace {self.namespace!r}"
+                f"lease (token type {type(token).__name__}) was not issued by "
+                f"a Redis provider for namespace {self.namespace!r}"
             )
         return token
 
@@ -304,10 +337,17 @@ class RedisProvider(_RedisLeases):
         ttl_s: Lease length in seconds.
         target: Which IDs the slot maps to.
         clock: Clock for local deadlines.
+        owner: Owner token stored as the slot key's value; unique per holder.
+            Defaults to ``"<hostname>:<pid>:<uuid4>"`` per acquire, which
+            exposes the host name and process ID to anyone who can read the
+            key.
 
     Raises:
         MissingExtraError: redis-py is not installed.
-        ConfigError: ``namespace``, ``ttl_s`` or ``target`` is invalid.
+        ConfigError: ``namespace``, ``ttl_s``, ``target`` or ``owner`` is
+            invalid.
+        InsecureWorkerIdWarning: (warning) the client has no
+            ``socket_timeout``.
     """
 
     def __init__(
@@ -318,8 +358,16 @@ class RedisProvider(_RedisLeases):
         ttl_s: float = 30.0,
         target: SlotTarget = "combined",
         clock: Clock | None = None,
+        owner: str | None = None,
     ) -> None:
-        super().__init__(namespace=namespace, ttl_s=ttl_s, target=target, clock=clock)
+        super().__init__(
+            namespace=namespace,
+            ttl_s=ttl_s,
+            target=target,
+            clock=clock,
+            owner=owner,
+        )
+        _warn_without_socket_timeout(client)
         self.client = client
         self._acquire_script = client.register_script(_ACQUIRE_LUA)
         self._renew_script = client.register_script(_RENEW_LUA)
@@ -345,7 +393,7 @@ class RedisProvider(_RedisLeases):
             ProviderError: Redis failed.
         """
         capacity = slot_capacity(config, self.target)
-        owner = _default_owner()
+        owner = self._new_owner()
         before = self.clock.monotonic()
         reply: object = None
         for args in self._acquire_windows(capacity, owner):
@@ -400,10 +448,17 @@ class AsyncRedisProvider(_RedisLeases):
         ttl_s: Lease length in seconds.
         target: Which IDs the slot maps to.
         clock: Clock for local deadlines.
+        owner: Owner token stored as the slot key's value; unique per holder.
+            Defaults to ``"<hostname>:<pid>:<uuid4>"`` per acquire, which
+            exposes the host name and process ID to anyone who can read the
+            key.
 
     Raises:
         MissingExtraError: redis-py is not installed.
-        ConfigError: ``namespace``, ``ttl_s`` or ``target`` is invalid.
+        ConfigError: ``namespace``, ``ttl_s``, ``target`` or ``owner`` is
+            invalid.
+        InsecureWorkerIdWarning: (warning) the client has no
+            ``socket_timeout``.
     """
 
     def __init__(
@@ -414,8 +469,16 @@ class AsyncRedisProvider(_RedisLeases):
         ttl_s: float = 30.0,
         target: SlotTarget = "combined",
         clock: Clock | None = None,
+        owner: str | None = None,
     ) -> None:
-        super().__init__(namespace=namespace, ttl_s=ttl_s, target=target, clock=clock)
+        super().__init__(
+            namespace=namespace,
+            ttl_s=ttl_s,
+            target=target,
+            clock=clock,
+            owner=owner,
+        )
+        _warn_without_socket_timeout(client)
         self.client = client
         self._acquire_script = client.register_script(_ACQUIRE_LUA)
         self._renew_script = client.register_script(_RENEW_LUA)
@@ -441,7 +504,7 @@ class AsyncRedisProvider(_RedisLeases):
             ProviderError: Redis failed.
         """
         capacity = slot_capacity(config, self.target)
-        owner = _default_owner()
+        owner = self._new_owner()
         before = self.clock.monotonic()
         reply: object = None
         for args in self._acquire_windows(capacity, owner):

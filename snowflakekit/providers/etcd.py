@@ -82,7 +82,7 @@ class _EtcdToken:
     lease: EtcdLease
     namespace: str
     slot: int
-    owner: str
+    owner: str = dataclasses.field(repr=False)
     worker_key: bytes
     last_ts_key: bytes
     released: bool = False
@@ -177,11 +177,15 @@ class EtcdProvider:
         ttl_s: Lease length in seconds.
         target: Which IDs the slot maps to.
         clock: Clock for local deadlines.
+        owner: Owner token stored as the worker key's value; unique per
+            holder. Defaults to ``"<hostname>:<pid>:<uuid4>"`` per acquire,
+            which exposes the host name and process ID to anyone who can read
+            the key.
 
     Raises:
         MissingExtraError: etcd3gw is not installed.
-        ConfigError: Invalid ``prefix``, ``namespace``, ``ttl_s`` or
-            ``target``.
+        ConfigError: Invalid ``prefix``, ``namespace``, ``ttl_s``, ``target``
+            or ``owner``.
     """
 
     def __init__(
@@ -193,8 +197,12 @@ class EtcdProvider:
         ttl_s: float = 30,
         target: SlotTarget = "combined",
         clock: Clock | None = None,
+        owner: str | None = None,
     ) -> None:
         self._etcd_error = _import_etcd3gw()
+        if owner is not None and (not isinstance(owner, str) or not owner):
+            raise ConfigError("owner must be a non-empty str", field="owner")
+        self.owner = owner
         if isinstance(ttl_s, bool) or not (
             isinstance(ttl_s, int | float) and math.isfinite(ttl_s) and ttl_s > 0
         ):
@@ -244,7 +252,7 @@ class EtcdProvider:
             ProviderError: etcd failed.
         """
         capacity = slot_capacity(config, self.target)
-        owner = _default_owner().encode()
+        owner = (self.owner if self.owner is not None else _default_owner()).encode()
         before = self._clock.monotonic()
         etcd_lease = self._call(lambda: self._client.lease(self._grant_ttl))
         try:
@@ -339,7 +347,10 @@ class EtcdProvider:
     def _token(lease: Lease) -> _EtcdToken:
         token = lease.token
         if not isinstance(token, _EtcdToken):
-            raise TypeError(f"lease {lease!r} was not issued by an EtcdProvider")
+            raise TypeError(
+                "lease was not issued by an EtcdProvider "
+                f"(token type {type(token).__name__})"
+            )
         return token
 
     @staticmethod

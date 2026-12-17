@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import importlib
 import os
 import sys
@@ -561,3 +562,37 @@ def test_module_imports_without_etcd3gw_and_construction_raises(
     with pytest.raises(MissingExtraError) as info:
         module.EtcdProvider(etcd, clock=fake_clock)
     assert info.value.extra == "etcd"
+
+
+# -- owner (S8) ----------------------------------------------------------------
+
+
+class _Foreign:
+    def __init__(self, owner: str) -> None:
+        self.owner = owner
+
+
+def test_custom_owner_is_stored_and_kept_out_of_reprs(
+    etcd: FakeEtcd3Client, fake_clock: FakeClock
+) -> None:
+    p = EtcdProvider(
+        FakeEtcd3Client(fake_clock, share=etcd),  # type: ignore[arg-type]
+        owner="svc-a",
+        clock=fake_clock,
+    )
+    lease = p.acquire(SnowflakeConfig())
+    assert p.owner == "svc-a"
+    assert lease.token.owner == "svc-a"  # type: ignore[attr-defined]
+    assert "svc-a" not in repr(lease)
+    p.renew(lease, 1)  # the stored value matches the configured owner
+    with pytest.raises(TypeError) as ei:
+        p.renew(dataclasses.replace(lease, token=_Foreign("svc-a")), 1)
+    assert "svc-a" not in str(ei.value)
+
+
+@pytest.mark.parametrize("owner", ["", 5])
+def test_bad_owner_rejected(
+    etcd: FakeEtcd3Client, fake_clock: FakeClock, owner: object
+) -> None:
+    with pytest.raises(ConfigError):
+        EtcdProvider(etcd, owner=owner, clock=fake_clock)  # type: ignore[arg-type]

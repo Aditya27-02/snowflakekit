@@ -334,6 +334,76 @@ def test_mysql_provider_connects_with_found_rows(
     assert all(not s.startswith("CREATE") for s in sql_texts(db))
 
 
+def _capture_connect(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    import pymysql
+
+    seen: list[dict[str, object]] = []
+    db = make_db()
+
+    def fake_connect(**kwargs: object) -> object:
+        seen.append(kwargs)
+        return db.connect()
+
+    monkeypatch.setattr(pymysql, "connect", fake_connect)
+    return seen
+
+
+def _mysql(**kw: Any) -> SqlLeaseProvider:
+    return MySQLProvider(
+        host="h", user="u", password="p", database="d", create_table=False, **kw
+    )
+
+
+def test_mysql_timeout_defaults_scale_with_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _capture_connect(monkeypatch)
+    _mysql(ttl_s=60.0).acquire(SnowflakeConfig())
+    assert seen[0]["connect_timeout"] == 10
+    assert seen[0]["read_timeout"] == 20
+    assert seen[0]["write_timeout"] == 20
+
+
+def test_mysql_explicit_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _capture_connect(monkeypatch)
+    _mysql(connect_timeout=1, read_timeout=2.5, write_timeout=3).acquire(
+        SnowflakeConfig()
+    )
+    assert seen[0]["connect_timeout"] == 1
+    assert seen[0]["read_timeout"] == 2.5
+    assert seen[0]["write_timeout"] == 3
+
+
+def test_mysql_ssl_and_connect_kwargs_pass_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pymysql.constants import CLIENT
+
+    seen = _capture_connect(monkeypatch)
+    _mysql(
+        ssl={"ca": "/ca.pem"}, charset="utf8mb4", client_flag=CLIENT.MULTI_STATEMENTS
+    ).acquire(SnowflakeConfig())
+    kw = seen[0]
+    assert kw["ssl"] == {"ca": "/ca.pem"}
+    assert kw["charset"] == "utf8mb4"
+    assert kw["autocommit"] is False
+    flag = kw["client_flag"]
+    assert isinstance(flag, int)
+    assert flag & CLIENT.FOUND_ROWS
+    assert flag & CLIENT.MULTI_STATEMENTS
+
+
+def test_mysql_no_ssl_kwarg_unless_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _capture_connect(monkeypatch)
+    _mysql().acquire(SnowflakeConfig())
+    assert "ssl" not in seen[0]
+
+
+def test_mysql_autocommit_cannot_be_overridden() -> None:
+    with pytest.raises(ConfigError, match="autocommit"):
+        _mysql(autocommit=True)
+
+
 def test_mysql_provider_connect_failure_is_provider_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
