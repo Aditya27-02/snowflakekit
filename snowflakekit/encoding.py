@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Literal
+from typing import Literal, NoReturn
 
 from .errors import ConfigError, DecodeError
 
@@ -15,9 +15,18 @@ __all__ = [
     "CODECS",
     "DECIMAL",
     "HEX",
+    "MAX_DECODE_BITS",
     "Codec",
     "get_codec",
 ]
+
+
+MAX_DECODE_BITS = 129
+"""Widest value, in bits, that :meth:`Codec.decode` accepts without ``bits=``.
+
+128-bit IDs fit, and so does ``2**128``."""
+
+_PY_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
 class Codec:
@@ -55,6 +64,35 @@ class Codec:
                 lookup.setdefault(src.lower(), idx)
                 lookup.setdefault(src.upper(), idx)
         self._lookup = lookup
+        self._base = len(alphabet)
+        self._kind = {"0123456789abcdef": 16, "0123456789": 10}.get(alphabet, 0)
+        self._zero = alphabet[0]
+        self._square = self._base * self._base
+        self._quad = self._square * self._square
+        self._alpha_set = frozenset(alphabet)
+        self._widths: dict[int, int] = {}
+        self._builtin_digits: bytes | None = None
+        self._pair_enc: list[str] = []
+        self._value_table = b""
+        self._setup_fast_paths(lookup)
+        #: Longest text :meth:`decode` accepts (width of ``MAX_DECODE_BITS`` bits).
+        self.max_length = self.width_for(MAX_DECODE_BITS)
+
+    def _setup_fast_paths(self, lookup: dict[str, int]) -> None:
+        base = self._base
+        self._pair_enc = [a + b for a in self.alphabet for b in self.alphabet]
+        if base <= 36 and all(ord(ch) < 128 for ch in lookup):
+            # Map every accepted character to its digit for int(text, base);
+            # everything else becomes "!", which int() rejects.
+            table = bytearray(b"!" * 256)
+            for ch, idx in lookup.items():
+                table[ord(ch)] = ord(_PY_DIGITS[idx])
+            self._builtin_digits = bytes(table)
+        elif all(ord(ch) < 128 for ch in lookup):
+            values = bytearray(b"\xff" * 256)
+            for ch, idx in lookup.items():
+                values[ord(ch)] = idx
+            self._value_table = bytes(values)
 
     def __repr__(self) -> str:
         return f"Codec({self.name!r})"
@@ -63,17 +101,37 @@ class Codec:
         """Return the number of characters needed for ``2**bits - 1``."""
         if isinstance(bits, bool) or not isinstance(bits, int) or bits < 0:
             raise ValueError(f"bits must be a non-negative int, got {bits!r}")
-        return len(self._digits((1 << bits) - 1))
+        width = self._widths.get(bits)
+        if width is None:
+            width = len(self._digits((1 << bits) - 1))
+            if len(self._widths) < 256:
+                self._widths[bits] = width
+        return width
 
     def _digits(self, value: int) -> str:
-        base = len(self.alphabet)
         if value == 0:
-            return self.alphabet[0]
-        out: list[str] = []
-        while value:
-            value, rem = divmod(value, base)
-            out.append(self.alphabet[rem])
-        return "".join(reversed(out))
+            return self._zero
+        kind = self._kind
+        if kind == 16:
+            return format(value, "x")
+        if kind == 10:
+            return str(value)
+        pairs = self._pair_enc
+        square = self._square
+        quad = self._quad
+        parts: list[str] = []
+        append = parts.append
+        while value >= quad:
+            value, rem = divmod(value, quad)
+            hi, lo = divmod(rem, square)
+            append(pairs[hi] + pairs[lo])
+        if value >= square:
+            hi, lo = divmod(value, square)
+            append(pairs[hi] + pairs[lo])
+        else:
+            append(pairs[value])
+        parts.reverse()
+        return "".join(parts).lstrip(self._zero) or self._zero
 
     def encode(
         self,
@@ -114,26 +172,96 @@ class Codec:
             )
         return self.alphabet[0] * (width - len(text)) + text
 
-    def decode(self, text: str) -> int:
+    def decode(
+        self, text: str, *, strict: bool = False, bits: int | None = None
+    ) -> int:
         """Decode text produced by :meth:`encode`.
 
+        By default decoding is lenient, for human input: extra leading zero
+        digits, either case for case-insensitive codecs and the base32 aliases
+        (``I``, ``L`` for ``1``, ``O`` for ``0``) are accepted, so several
+        strings give one ID. Use ``strict=True`` when the text itself is a key
+        (cache key, uniqueness check, permission check).
+
+        Args:
+            text: The encoded text. At most :attr:`max_length` characters (the
+                width of ``MAX_DECODE_BITS`` bits; ``width_for(bits)`` if ``bits`` is
+                given).
+            strict: Accept only the exact output of :meth:`encode`: characters
+                from the alphabet only (no other case, no aliases), and no
+                leading zero digits, except that with ``bits`` the text must
+                have exactly ``width_for(bits)`` characters.
+            bits: Largest ID width. Text longer than ``width_for(bits)`` or a
+                value of ``2**bits`` or more raises ``DecodeError``.
+
         Raises:
-            DecodeError: Empty input or a character outside the alphabet.
+            DecodeError: Empty or over-long input, a character outside the
+                alphabet (with ``position`` and ``char``), a value that does
+                not fit ``bits``, or, in strict mode, non-canonical text.
         """
         if not isinstance(text, str) or not text:
             raise DecodeError("cannot decode empty input")
-        base = len(self.alphabet)
+        limit = self.max_length if bits is None else self.width_for(bits)
+        if len(text) > limit:
+            raise DecodeError(
+                f"input has {len(text)} characters, more than the {limit} "
+                f"allowed for {self.name}"
+            )
+        if strict and not self._alpha_set.issuperset(text):
+            self._raise_bad_char(text, strict=True)
+        value = self._decode(text)
+        if bits is not None and value >> bits:
+            raise DecodeError(f"value does not fit in {bits} bits")
+        if strict:
+            if bits is not None:
+                if len(text) != limit:
+                    raise DecodeError(
+                        f"not canonical: {self.name} text for {bits} bits must "
+                        f"have exactly {limit} characters"
+                    )
+            elif len(text) > 1 and text[0] == self.alphabet[0]:
+                raise DecodeError("not canonical: leading zero digit")
+        return value
+
+    def _decode(self, text: str) -> int:
+        digits = self._builtin_digits
+        if digits is not None:
+            try:
+                return int(text.encode("ascii").translate(digits), self._base)
+            except (UnicodeEncodeError, ValueError):
+                self._raise_bad_char(text, strict=False)
+        table = self._value_table
+        if not table:  # custom non-ASCII alphabet
+            lookup, base = self._lookup, self._base
+            value = 0
+            for char in text:
+                idx = lookup.get(char)
+                if idx is None:
+                    self._raise_bad_char(text, strict=False)
+                value = value * base + idx
+            return value
+        try:
+            digits = text.encode("ascii").translate(table)
+        except UnicodeEncodeError:
+            self._raise_bad_char(text, strict=False)
+        if 255 in digits:
+            self._raise_bad_char(text, strict=False)
+        base = self._base
         value = 0
+        for digit in digits:
+            value = value * base + digit
+        return value
+
+    def _raise_bad_char(self, text: str, *, strict: bool) -> NoReturn:
+        accepted = self._alpha_set if strict else self._lookup
         for pos, char in enumerate(text):
-            idx = self._lookup.get(char)
-            if idx is None:
+            if char not in accepted:
                 raise DecodeError(
                     f"invalid character {char!r} at position {pos} for {self.name}",
                     position=pos,
                     char=char,
                 )
-            value = value * base + idx
-        return value
+        raise DecodeError(f"cannot decode {text!r} as {self.name}")  # pragma: no cover
 
 
 BASE62 = Codec(

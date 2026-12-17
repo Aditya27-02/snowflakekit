@@ -155,3 +155,9 @@ def test_compose_rejects_non_int_timestamp(bad: object) -> None:
     with pytest.raises(ConfigError, match="timestamp_ms must be an int") as exc:
         compose(CFG, timestamp_ms=bad)  # type: ignore[arg-type]
     assert exc.value.field == "timestamp_ms"
+
+
+def test_parse_overlong_decimal_string_is_decode_error() -> None:
+    for text in ("1" * 5000, "1" * 40, "0" * 5000):
+        with pytest.raises(DecodeError, match="characters"):
+            parse(text, preset="twitter")

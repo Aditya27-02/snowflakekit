@@ -6,6 +6,7 @@ import datetime as dt
 from dataclasses import dataclass, field
 from typing import NewType
 
+from ..encoding import DECIMAL
 from ..errors import ConfigError, DecodeError
 from ..presets import get_preset
 from .config import SnowflakeConfig
@@ -58,6 +59,9 @@ class SnowflakeInfo:
             "worker_id": self.worker_id,
             "sequence": self.sequence,
         }
+
+
+_MAX_DECIMAL_CHARS = DECIMAL.max_length
 
 
 def parse_with(config: SnowflakeConfig, snowflake_id: int) -> SnowflakeInfo:
@@ -122,6 +126,11 @@ def parse(
     elif epoch_ms is not None:
         raise TypeError("epoch_ms= applies only with preset=; set it on the config")
     if isinstance(value, str):
+        if len(value) > _MAX_DECIMAL_CHARS:
+            raise DecodeError(
+                f"decimal ID string has {len(value)} characters, "
+                f"more than the {_MAX_DECIMAL_CHARS} allowed"
+            )
         if not (value.isascii() and value.isdigit()):
             raise DecodeError(f"{value!r} is not a decimal ID string")
         number = int(value)

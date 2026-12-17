@@ -111,6 +111,48 @@ assert encoding.BASE36.decode("ZZ") == encoding.BASE36.decode("zz")
 assert encoding.BASE32.decode("oIl") == encoding.BASE32.decode("011")
 ```
 
+### Input length
+
+`decode` refuses text longer than `codec.max_length` characters (the width of a 129-bit
+value, so every 128-bit ID fits) and raises `DecodeError`. Without a cap, a very long string
+from a URL or request body would cost time quadratic in its length. Pass `bits=` to tighten
+the limit to your layout and to reject values that do not fit:
+
+```python
+from snowflakekit import DecodeError, encoding
+
+try:
+    encoding.BASE62.decode("z" * 12, bits=64)
+except DecodeError as exc:
+    print(exc)
+```
+
+`snowflakekit.parse` applies the same cap to decimal strings, and `SnowflakeIDStr` accepts
+at most 20 digits and values up to `2**64 - 1`.
+
+### Strict decoding
+
+Several strings decode to one ID: extra leading zero digits (`"0001"` and `"1"`), either case
+for `base36`, `base32` and `hex`, and the base32 look-alikes. That is friendly for typed input
+but wrong when the text itself is a cache key, a uniqueness key or part of a permission check,
+because two different strings then name the same ID. Use `strict=True` there. It accepts only
+what `encode` would output: alphabet characters only (no other case, no aliases) and no
+leading zero digit. With `bits=` the text must have exactly `width_for(bits)` characters, the
+output of `encode(value, "auto", bits=bits)`.
+
+```python
+from snowflakekit import DecodeError, encoding
+
+assert encoding.BASE62.decode("1", strict=True) == 1
+assert encoding.BASE62.decode("00000000001", strict=True, bits=64) == 1
+for text in ("0001", "ff"):
+    codec = encoding.BASE62 if text == "0001" else encoding.BASE32
+    try:
+        codec.decode(text, strict=True)
+    except DecodeError as exc:
+        print(exc)
+```
+
 Decoding returns the integer only. To read the fields (time, worker, sequence) from it, use
 `SnowflakeGenerator.parse` or `snowflakekit.parse` with the layout that issued the ID; see
 [Layouts and presets](layouts.md).

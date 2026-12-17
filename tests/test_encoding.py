@@ -193,3 +193,110 @@ def test_case_sensitivity() -> None:
     assert BASE62.decode("a") != BASE62.decode("A")
     assert HEX.decode("aB") == 0xAB
     assert BASE36.decode("Ab") == BASE36.decode("aB")
+
+
+# --- S2: input length cap ---------------------------------------------------
+
+
+@pytest.mark.parametrize("codec", ALL, ids=lambda c: c.name)
+def test_decode_rejects_overlong_input(codec) -> None:  # type: ignore[no-untyped-def]
+    too_long = codec.alphabet[1] * (codec.max_length + 1)
+    with pytest.raises(DecodeError, match="characters"):
+        codec.decode(too_long)
+    with pytest.raises(DecodeError):
+        codec.decode(codec.alphabet[1] * 100_000)
+    # the widest accepted value still decodes
+    assert codec.decode(codec.encode(2**128)) == 2**128
+
+
+def test_decode_bits_tightens() -> None:
+    assert BASE62.decode(BASE62.encode(2**63 - 1), bits=63) == 2**63 - 1
+    with pytest.raises(DecodeError, match="63 bits"):
+        BASE62.decode(BASE62.encode(2**63), bits=63)
+    with pytest.raises(DecodeError, match="characters"):
+        BASE62.decode("1" * 12, bits=64)
+    with pytest.raises(DecodeError):
+        HEX.decode("1" + "0" * 16, bits=64)
+
+
+# --- S9: strict mode --------------------------------------------------------
+
+
+@pytest.mark.parametrize("codec", ALL, ids=lambda c: c.name)
+@given(x=st.integers(min_value=0, max_value=2**64 - 1))
+def test_strict_accepts_encode_output(codec, x: int) -> None:  # type: ignore[no-untyped-def]
+    assert codec.decode(codec.encode(x), strict=True) == x
+    padded = codec.encode(x, "auto")
+    assert codec.decode(padded, strict=True, bits=64) == x
+
+
+def test_strict_rejects_non_canonical() -> None:
+    assert BASE62.decode("0001") == 1
+    with pytest.raises(DecodeError, match="leading zero"):
+        BASE62.decode("0001", strict=True)
+    assert BASE62.decode("0", strict=True) == 0
+    with pytest.raises(DecodeError, match="exactly 11"):
+        BASE62.decode("1", strict=True, bits=64)
+    with pytest.raises(DecodeError, match="leading zero"):
+        BASE62.decode("00", strict=True)
+    # case: base36 / hex canonical output is lowercase, base32 uppercase
+    assert HEX.decode("FF") == 255
+    with pytest.raises(DecodeError) as exc:
+        HEX.decode("FF", strict=True)
+    assert exc.value.position == 0
+    assert exc.value.char == "F"
+    with pytest.raises(DecodeError):
+        BASE36.decode("Ab", strict=True)
+    with pytest.raises(DecodeError):
+        BASE32.decode("z", strict=True)
+    # base32 aliases
+    assert BASE32.decode("O1") == BASE32.decode("01")
+    for alias in ("I", "L", "O"):
+        with pytest.raises(DecodeError) as exc2:
+            BASE32.decode(alias, strict=True)
+        assert exc2.value.char == alias
+
+
+# --- P1: fast paths keep the old behaviour ----------------------------------
+
+
+@pytest.mark.parametrize("codec", ALL, ids=lambda c: c.name)
+def test_decode_bad_chars_keep_position(codec) -> None:  # type: ignore[no-untyped-def]
+    ok = codec.alphabet[1]
+    for bad in ("_", " ", "+", "-", "x", "é", "٣"):
+        if bad in codec._lookup:
+            continue
+        with pytest.raises(DecodeError) as exc:
+            codec.decode(ok + ok + bad + ok)
+        assert exc.value.position == 2
+        assert exc.value.char == bad
+
+
+@given(st.integers(min_value=0, max_value=2**128))
+def test_all_codecs_match_reference(x: int) -> None:
+    for codec in ALL:
+        base = len(codec.alphabet)
+        ref = ""
+        n = x
+        while n:
+            n, r = divmod(n, base)
+            ref = codec.alphabet[r] + ref
+        ref = ref or codec.alphabet[0]
+        assert codec.encode(x) == ref
+        assert codec.decode(ref) == x
+
+
+def test_custom_codecs_round_trip() -> None:
+    from snowflakekit.encoding import Codec
+
+    wide = Codec("wide", "".join(chr(0x4E00 + i) for i in range(40)))
+    ci = Codec(
+        "ci", "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[:40]
+    )
+    for codec in (wide, ci):
+        for x in (0, 1, 39, 40, 1600, 2**64 - 1):
+            assert codec.decode(codec.encode(x)) == x
+            assert codec.decode(codec.encode(x), strict=True) == x
+    with pytest.raises(DecodeError) as exc:
+        wide.decode(wide.alphabet[1] + "a")
+    assert exc.value.position == 1

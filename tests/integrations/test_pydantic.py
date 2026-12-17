@@ -64,6 +64,7 @@ def test_json_schema() -> None:
         prop = M.model_json_schema(mode=mode)["properties"]["id"]
         assert prop["type"] == "string"
         assert prop["pattern"] == "^[0-9]+$"
+        assert prop["maxLength"] == 20
 
 
 def test_fastapi_example() -> None:
@@ -84,3 +85,14 @@ def test_fastapi_example() -> None:
     assert isinstance(a, str)
     assert a.isdigit()
     assert int(b) > int(a)
+
+
+def test_rejects_oversized_values() -> None:
+    top = 2**64 - 1
+    assert M(id=top).id == top
+    assert M(id=str(top)).id == top
+    for bad in (top + 1, str(top + 1), "9" * 5000, "0" * 21, 10**5000):
+        with pytest.raises(ValidationError):
+            M(id=bad)
+    with pytest.raises(ValidationError):
+        M.model_validate_json('{"id": "' + "1" * 100_000 + '"}')

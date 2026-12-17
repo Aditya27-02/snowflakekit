@@ -25,6 +25,8 @@ from pathlib import Path
 import pyperf
 
 from snowflakekit import SnowflakeConfig, SnowflakeGenerator
+from snowflakekit.runtime.clock import SystemClock
+from snowflakekit.testing import MemoryRegistry
 
 THREADS = 8
 BATCH = 1000
@@ -48,6 +50,14 @@ def _snowflakekit_wide() -> SnowflakeGenerator:
     return SnowflakeGenerator(config, worker_ids=1)
 
 
+def _snowflakekit_leased() -> SnowflakeGenerator:
+    # Worker IDs come from an in-memory lease (no infrastructure), so every
+    # ID also pays for the lease check that production lease providers need.
+    clock = SystemClock()
+    provider = MemoryRegistry(clock).provider()
+    return SnowflakeGenerator(worker_ids=provider, clock=clock)
+
+
 def _spin(gen: object) -> Callable[[], int]:
     """Wrap snowflake-id: it returns None when the sequence is used up."""
     nxt = gen.__next__  # type: ignore[attr-defined]
@@ -68,6 +78,9 @@ def _build(name: str) -> dict[str, object] | None:
         return {"one": gen.next_id, "many": gen.next_ids, "aone": gen.anext_id}
     if name == "snowflakekit (18-bit sequence)":
         gen = _snowflakekit_wide()
+        return {"one": gen.next_id, "many": gen.next_ids, "aone": gen.anext_id}
+    if name == "snowflakekit (leased)":
+        gen = _snowflakekit_leased()
         return {"one": gen.next_id, "many": gen.next_ids, "aone": gen.anext_id}
     if name == "snowflake-id":
         import snowflake
@@ -102,6 +115,7 @@ def _build(name: str) -> dict[str, object] | None:
 COMPETITORS = [
     "snowflakekit",
     "snowflakekit (18-bit sequence)",
+    "snowflakekit (leased)",
     "snowflake-id",
     "uuid.uuid7",
     "uuid-utils uuid7",
@@ -267,6 +281,10 @@ waits for the next millisecond instead of repeating an ID. That shows up in the 
 `batch` column. The row `snowflakekit (18-bit sequence)` uses a layout with \
 262,144 IDs per millisecond to show the cost without waiting; it is a different \
 layout (4 worker bits, so 16 generators), not a tuning trick.
+- **Leased worker IDs.** The row `snowflakekit (leased)` takes its worker ID \
+from an in-memory lease provider, so each ID also pays for the lease check \
+(monotonic clock read, wall budget, fencing). Real providers add no cost per ID, \
+only a background renew.
 - **snowflake-id does not wait.** It returns `None` when the sequence is used up \
 in a millisecond and is not thread-safe. The benchmark retries until it gets an \
 ID, and wraps it in a lock in the `threads` scenario, so the IDs it produces are \

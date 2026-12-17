@@ -7,7 +7,8 @@ locally as plain timings::
 
 Design notes:
 
-* The generator uses static worker IDs, so no provider or lease code runs.
+* Most generators use static worker IDs, so no provider or lease code runs.
+  ``test_next_id_leased`` uses an in-memory lease provider to cover that path.
 * The clock is a ``FakeClock``. When a millisecond's sequence is used up the
   generator "sleeps" on it, which only advances the fake time. The timings
   therefore never include a real wait for the next millisecond and do not
@@ -21,7 +22,7 @@ from typing import Any
 import pytest
 
 from snowflakekit import SnowflakeGenerator, encoding
-from snowflakekit.testing import FakeClock
+from snowflakekit.testing import FakeClock, MemoryRegistry
 
 pytest.importorskip("pytest_codspeed")
 
@@ -54,3 +55,40 @@ def test_base62_encode(benchmark: Any) -> None:
     """Encoding one 64-bit value as base62."""
     value = 1_234_567_890_123_456_789
     benchmark(encoding.BASE62.encode, value)
+
+
+def test_base62_decode(benchmark: Any) -> None:
+    """Decoding one 64-bit value from base62."""
+    benchmark(encoding.BASE62.decode, "1TCKi1nFuNh")
+
+
+@pytest.mark.parametrize("name", ["base58", "base36", "base32", "hex", "decimal"])
+def test_codec_round_trip(benchmark: Any, name: str) -> None:
+    """Encoding then decoding one 64-bit value."""
+    codec = encoding.get_codec(name)
+    value = 1_234_567_890_123_456_789
+
+    def run() -> int:
+        return codec.decode(codec.encode(value))
+
+    benchmark(run)
+
+
+def test_base62_decode_strict(benchmark: Any) -> None:
+    """Strict decoding of one 64-bit value."""
+    text = encoding.BASE62.encode(1_234_567_890_123_456_789, "auto")
+
+    def run() -> int:
+        return encoding.BASE62.decode(text, strict=True, bits=64)
+
+    benchmark(run)
+
+
+def test_next_id_leased(benchmark: Any) -> None:
+    """One ``next_id()`` call with the worker ID held on an in-memory lease."""
+    clock = FakeClock()
+    gen = SnowflakeGenerator(worker_ids=MemoryRegistry(clock).provider(), clock=clock)
+    try:
+        benchmark(gen.next_id)
+    finally:
+        gen.close()
