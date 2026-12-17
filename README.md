@@ -288,11 +288,12 @@ snowflakekit encode 310931223683792896 --codec base62 --width auto
 snowflakekit decode 0My4EYZEdtI --codec base62
 ```
 
-The layout options (`--preset`, `--epoch-ms`, `--time-bits`, ...) are shared by `generate`, `inspect` and `layout`; `inspect` needs them, because an ID does not record its layout. Add `--json` for machine-readable output. Run `snowflakekit <command> --help` for the full list.
+The layout options (`--preset`, `--epoch-ms`, `--time-bits`, ...) are shared by `generate`, `inspect` and `layout`; `inspect` needs them, because an ID does not record its layout. Add `--json` to `generate`, `inspect`, or `layout` for machine-readable output. See the [command-line guide](docs/cli.md) for options and shell examples.
 
 ## Guides
 
 - [Documentation index](docs/README.md)
+- [Command-line guide](docs/cli.md)
 - [Layouts and presets](docs/layouts.md)
 - [Encodings](docs/encodings.md)
 - [Choosing an ID: Snowflake, UUIDv7, ULID](docs/choosing-an-id.md)
