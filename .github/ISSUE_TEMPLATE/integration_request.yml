@@ -1,0 +1,43 @@
+name: Integration or provider request
+description: Ask for (or offer to build) support for another library, ORM, framework or worker-ID backend.
+labels: ["enhancement", "integration"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Existing integrations: Django, SQLAlchemy, Tortoise ORM, Pydantic.
+        Existing worker-ID providers: Redis, PostgreSQL, asyncpg, MySQL, ZooKeeper, etcd, Kubernetes, hostname, IP, env.
+        Please check the open integration tracking issue first, so two people do not build the same thing.
+  - type: input
+    id: library
+    attributes:
+      label: Library
+      placeholder: "e.g. Peewee, SQLModel, Piccolo, Consul"
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - ORM / model field
+        - Web framework
+        - Serialization / validation
+        - Worker-ID provider (lease backend)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: usage
+    attributes:
+      label: How it would be used
+      description: A short sketch of the API you have in mind.
+      render: python
+    validations:
+      required: true
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: I would like to build this myself.
