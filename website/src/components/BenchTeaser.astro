@@ -5,8 +5,9 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
   <h2>Benchmarks, in the open</h2>
   <div class="sk-bench">
     <p>
-      snowflakekit is pure Python and a single ID costs more than it does in smaller generators.
-      You get locking, fencing and layout checks for that cost, and performance work is in progress.
+      A thread-safe single ID costs about 545 ns in pure Python, and a batch costs 13 ns per ID with an
+      18-bit sequence, over 20 times faster per ID than snowflake-id. Generators without locks or
+      fencing are faster for one ID at a time.
       The benchmarks page lists every measured number with the machine and Python version, so you can
       decide whether the trade fits your workload.
     </p>

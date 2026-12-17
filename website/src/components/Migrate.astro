@@ -33,7 +33,9 @@ const rows = [
           <td class="yes">{b ? 'Yes' : 'No'}</td>
         </tr>
       ))}
-      <tr><th scope="row">Speed, single ID</th><td>~287 ns</td><td>~1.2 µs</td></tr>
+      <tr><th scope="row">Single ID, one thread</th><td>~305 ns (no lock)</td><td>~545 ns (thread-safe)</td></tr>
+      <tr><th scope="row">8 threads, per ID</th><td>~430 ns (your lock)</td><td>~525 ns</td></tr>
+      <tr><th scope="row">Batch, per ID</th><td>No batch API</td><td class="yes">13 ns (18-bit sequence)</td></tr>
     </tbody>
   </table>
 </section>

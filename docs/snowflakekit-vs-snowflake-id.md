@@ -31,9 +31,11 @@ This page was written against `snowflake-id` 1.0.2 and the `snowflakekit` 1.x AP
 | License | MIT | Apache-2.0 |
 | Python versions | 3.8 to 3.12 (per its classifiers) | 3.11 and newer |
 | Dependencies | None | None for the core; providers and integrations are extras |
-| Speed, single ID | about 287 ns | about 1.2 µs. snowflakekit is pure Python and does more work per call. Optimisation is in progress |
+| Speed, single ID | about 305 ns, with no lock | about 545 ns, thread-safe |
+| Speed, 8 threads (per ID) | about 430 ns, behind your own lock | about 525 ns |
+| Speed, batch (per ID) | no batch API; about 285 ns per call in a loop | 242 ns on the default layout (its limit of 4,096 IDs per ms); 13 ns with an 18-bit sequence |
 
-The speed row is measured, not guessed: the numbers come from the [benchmarks page](benchmarks.md) (pyperf, CPython 3.13, one machine). If you generate IDs in a tight loop on one thread and nothing else matters, `snowflake-id` is faster today.
+The speed row is measured, not guessed: the numbers come from the [benchmarks page](benchmarks.md) (pyperf, CPython 3.13, one machine). `snowflake-id` is still faster for one ID at a time on one thread, because it takes no lock and does no checks. Once it is shared between threads behind a lock, the gap is small, and for batches snowflakekit is far faster.
 
 ## When to stay on snowflake-id
 
