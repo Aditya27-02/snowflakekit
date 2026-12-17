@@ -52,13 +52,15 @@ number (`js_safe_until`).
 | `instagram` | 41 time, 13 node, 10 seq | 64 | no | 2011-08-24 (Instagram) | 2081-04-30 | 1,024,000 |
 | `mastodon` | 48 time, 16 seq | 64 | no | 1970-01-01 | year 9999 and beyond | 65,536,000 |
 | `js_safe` | 41 time, 4 worker, 8 seq | 53 | yes | 2024-08-10 | 2094-04-17 | 256,000 |
-| `bits32` | 21 time (1 s), 3 worker, 8 seq | 32 | yes | none, pass `epoch_ms` | epoch + 24 days | 256 |
+| `bits32` | 21 time (1 s), 2 worker, 8 seq | 31 | yes | none, pass `epoch_ms` | epoch + 24 days | 256 |
 | `bits48` | 31 time (1 s), 3 node, 3 worker, 11 seq | 48 | yes | 2024-08-10 | 2092-08-29 | 2,048 |
 | `bits96` | 48 time, 16 node, 16 worker, 16 seq | 96 | no | 2024-08-10 | year 9999 and beyond | 65,536,000 |
 
 Notes on the table.
 
-- `bits32` is for demos. A 24-day lifespan is not enough for real data.
+- `bits32` is for demos and small-scale use. It is 31 bits, so every ID fits a signed 32-bit
+  `INT` (Postgres, MySQL; max `2**31 - 1`). A 24-day lifespan and 4 generators are not
+  enough for real data; see "32-bit trade-offs" below.
 - `sonyflake` defaults to Sonyflake v2's epoch (2025-01-01); for IDs from sony/sonyflake v1
   pass `epoch_ms=SONYFLAKE_V1_EPOCH_MS` (2014-09-01). Both constants are in
   `snowflakekit.presets`.
@@ -71,6 +73,21 @@ Notes on the table.
 - `bits96` does not fit 64 bits at all. Store it as text or bytes.
 - The end dates depend on the epoch. They are what `describe()` reports with the default
   epoch.
+
+### 32-bit trade-offs
+
+A signed 32-bit `INT` holds 31 bits of ID, and those 31 bits are split between three
+things. `bits32` spends them as 21 time bits (1 s units, about 24 days), 2 worker bits
+(4 generators) and 8 sequence bits (256 IDs per second per generator). More of one means
+less of another: each extra worker bit halves the lifetime or the throughput. If you need more than a few
+weeks, more than 4 generators or more than 1,000 IDs per second, use `js_safe` (53 bits)
+or a 64-bit layout and encode the ID (see `docs/encodings.md`).
+
+To make a custom small layout fail loudly instead of overflowing a column, set
+`max_bits`: `SnowflakeConfig(..., max_bits=31)` raises `ConfigError` if the layout is
+wider. `describe()` shows `fits int32 (signed)` and `int32 safe until`. Decoding a 31-bit
+ID needs the same config (epoch, time unit and bit widths) that generated it, because the
+ID carries no layout information.
 
 ```python
 from snowflakekit import SnowflakeGenerator, presets

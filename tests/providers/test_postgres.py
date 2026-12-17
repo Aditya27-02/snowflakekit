@@ -455,3 +455,26 @@ def test_integration_release_keeps_max_last_ts(
     assert again.last_timestamp_ms == 1_800_000_000_000
     with pytest.raises(LeaseLostError):
         p.renew(lease, 1)
+
+
+@pytest.mark.integration
+@needs_postgres
+def test_integration_bits32_max_id_fits_integer_column(pg_table: str) -> None:
+    """The largest bits32 ID is accepted by a Postgres INTEGER column."""
+    assert POSTGRES_URL
+    import psycopg
+
+    from snowflakekit.presets import bits32
+
+    epoch_ms = 1_700_000_000_000
+    cfg = bits32(epoch_ms=epoch_ms)
+    biggest = cfg.compose(
+        timestamp_ms=epoch_ms + ((1 << cfg.time_bits) - 1) * cfg.time_unit_ms,
+        worker_id=cfg.max_worker_id,
+        sequence=cfg.ids_per_unit - 1,
+    )
+    with psycopg.connect(POSTGRES_URL, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE {pg_table} (id INTEGER PRIMARY KEY)")
+        conn.execute(f"INSERT INTO {pg_table} VALUES (%s)", (biggest,))
+        row = conn.execute(f"SELECT id FROM {pg_table}").fetchone()
+    assert row == (2**31 - 1,)

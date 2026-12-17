@@ -34,6 +34,8 @@ class LayoutReport:
         lifetime: ``2**time_bits * time_unit_ms``.
         end_of_life: When the time bits run out (UTC).
         remaining: ``end_of_life - now`` (may be negative).
+        fits_int32_signed: ``total_bits <= 31``.
+        int32_safe_until: When IDs pass ``2**31 - 1``; None if they never do.
         fits_int64_signed: ``total_bits <= 63``.
         int64_safe_until: When IDs pass ``2**63 - 1``; None if they never do.
         js_safe: ``total_bits <= 53``.
@@ -53,6 +55,8 @@ class LayoutReport:
     lifetime: timedelta
     end_of_life: datetime
     remaining: timedelta
+    fits_int32_signed: bool
+    int32_safe_until: datetime | None
     fits_int64_signed: bool
     int64_safe_until: datetime | None
     js_safe: bool
@@ -74,6 +78,8 @@ class LayoutReport:
             ("lifetime", f"{self.lifetime.days / 365.2425:,.1f} years"),
             ("end of life", _fmt_dt(self.end_of_life)),
             ("remaining", f"{self.remaining.days / 365.2425:,.1f} years"),
+            ("fits int32 (signed)", "yes" if self.fits_int32_signed else "no"),
+            ("int32 safe until", _fmt_opt(self.int32_safe_until)),
             ("fits int64 (signed)", "yes" if self.fits_int64_signed else "no"),
             ("int64 safe until", _fmt_opt(self.int64_safe_until)),
             ("js safe (53 bits)", "yes" if self.js_safe else "no"),
@@ -151,6 +157,10 @@ def build_report(
     remaining = end_of_life - _ms_to_dt(now_ms)
 
     shift = layout.shift("time")
+    fits_int32 = total <= 31
+    int32_until = (
+        None if fits_int32 else _safe_until(epoch_ms, unit, time_bits, shift, 31)
+    )
     fits_int64 = total <= 63
     js_safe = total <= 53
     int64_until = (
@@ -187,6 +197,8 @@ def build_report(
         lifetime=lifetime,
         end_of_life=end_of_life,
         remaining=remaining,
+        fits_int32_signed=fits_int32,
+        int32_safe_until=int32_until,
         fits_int64_signed=fits_int64,
         int64_safe_until=int64_until,
         js_safe=js_safe,

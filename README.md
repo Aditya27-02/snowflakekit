@@ -77,7 +77,7 @@ print(info.timestamp_ms, info.worker_id, info.sequence)
 | `js_safe()` | 53 | 41 time, 4 worker, 8 seq | 256 | 2094-04-17 |
 | `bits48()` | 48 | 31 time (1 s), 3 node, 3 worker, 11 seq | 2048 | 2092-08-29 |
 | `bits96()` | 96, unsigned | 48 time, 16 node, 16 worker, 16 seq | 65536 | about 8,900 years |
-| `bits32(epoch_ms=...)` | 32 | 21 time (1 s), 3 worker, 8 seq | 256 | about 24 days after your epoch; demos only |
+| `bits32(epoch_ms=...)` | 31 (fits a signed 32-bit `INT`) | 21 time (1 s), 2 worker, 8 seq | 256 | about 24 days after your epoch; 4 generators; demos only |
 
 Layouts wider than 63 bits do not fit a signed `BIGINT`. They need `signed=False` and a `NUMERIC(20)` or `BIGINT UNSIGNED` column. A custom layout:
 

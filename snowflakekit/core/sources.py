@@ -23,6 +23,7 @@ _INT_FIELDS = (
     "node_id",
     "worker_id",
     "max_backwards_ms",
+    "max_bits",
 )
 _STR_FIELDS = ("clock_backwards", "clock")
 _KNOWN = frozenset((*_INT_FIELDS, *_STR_FIELDS, "signed", "order"))

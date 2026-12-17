@@ -74,6 +74,7 @@ def _build(
     clock_backwards: ClockPolicy,
     max_backwards_ms: int,
     clock: ClockKind,
+    max_bits: int | None = None,
 ) -> SnowflakeConfig:
     return SnowflakeConfig(
         epoch_ms=epoch_ms,
@@ -89,6 +90,7 @@ def _build(
         clock_backwards=clock_backwards,
         max_backwards_ms=max_backwards_ms,
         clock=clock,
+        max_bits=max_bits,
     )
 
 
@@ -360,10 +362,14 @@ def bits32(
     max_backwards_ms: int = 10,
     clock: ClockKind = "system",
 ) -> SnowflakeConfig:
-    """32-bit demo layout: 21 time (1 s) / 3 worker / 8 sequence.
+    """31-bit layout for a signed 32-bit INT: 21 time (1 s) / 2 worker / 8 seq.
 
-    Lifespan only about 24 days from the epoch; 256 IDs per second per
-    generator. For demos; ``epoch_ms`` is required.
+    Every ID is at most ``2**31 - 1``, so it fits a Postgres or MySQL
+    ``INT`` column. The cost is a lifespan of about 24 days from the epoch,
+    256 IDs per second per generator and at most 4 generators. Use it for
+    small-scale or demo work only; for real workloads use
+    :func:`js_safe` or a 64-bit layout with an encoding. ``epoch_ms`` is
+    required.
 
     Args:
         epoch_ms: Unix epoch of the time field, in ms.
@@ -379,7 +385,7 @@ def bits32(
     return _build(
         time_bits=21,
         node_bits=0,
-        worker_bits=3,
+        worker_bits=2,
         sequence_bits=8,
         time_unit_ms=1000,
         signed=True,
@@ -390,6 +396,7 @@ def bits32(
         clock_backwards=clock_backwards,
         max_backwards_ms=max_backwards_ms,
         clock=clock,
+        max_bits=31,
     )
 
 

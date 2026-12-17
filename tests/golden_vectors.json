@@ -112,12 +112,12 @@
   {
     "preset": "bits32",
     "epoch_ms": 1700000000000,
-    "id": 2048001530,
+    "id": 1024000506,
     "timestamp_ms": 1701000000000,
     "node_id": 0,
-    "worker_id": 5,
+    "worker_id": 1,
     "sequence": 250,
-    "note": "hand-computed (21 time in s / 3 worker / 8 seq, 32 bits)"
+    "note": "hand-computed (21 time in s / 2 worker / 8 seq, 31 bits)"
   },
   {
     "preset": "bits48",

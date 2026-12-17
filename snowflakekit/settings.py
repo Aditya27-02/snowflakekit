@@ -57,6 +57,7 @@ class SnowflakeOptions(BaseModel):
     order: tuple[str, ...] | None = None
     clock_backwards: Literal["wait", "raise", "logical"] | None = None
     max_backwards_ms: int | None = None
+    max_bits: int | None = None
     clock: Literal["system", "monotonic"] | None = None
     worker_id_strategy: Literal["static", "env", "k8s", "ip", "slot", "hostname"] = (
         "static"

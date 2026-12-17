@@ -78,6 +78,8 @@ class SnowflakeConfig:
         node_id: This generator's node ID.
         worker_id: This generator's worker ID.
         signed: Whether IDs must fit a signed 64-bit integer.
+        max_bits: Optional cap on the total layout width; a wider layout is
+            rejected (``bits32`` sets 31 so IDs fit a signed 32-bit INT).
         order: Segment order, most significant first.
         clock_backwards: What to do when the clock moves backwards.
         max_backwards_ms: Largest backwards step (or logical lead) tolerated.
@@ -97,6 +99,7 @@ class SnowflakeConfig:
     clock_backwards: ClockPolicy = "wait"
     max_backwards_ms: int = 10
     clock: ClockKind = "system"
+    max_bits: int | None = None
     _layout: Layout = field(init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
@@ -127,6 +130,13 @@ class SnowflakeConfig:
             raise ConfigError(
                 f"signed must be a bool, got {self.signed!r}", field="signed"
             )
+        if self.max_bits is not None and (
+            isinstance(self.max_bits, bool) or not isinstance(self.max_bits, int)
+        ):
+            raise ConfigError(
+                f"max_bits must be an int or None, got {self.max_bits!r}",
+                field="max_bits",
+            )
 
     def _validate(self) -> None:
         """Reject invalid configurations.
@@ -136,6 +146,15 @@ class SnowflakeConfig:
         """
         if self.sequence_bits < 1:
             raise ConfigError("sequence_bits must be >= 1", field="sequence_bits")
+        if self.max_bits is not None:
+            if self.max_bits < 1:
+                raise ConfigError("max_bits must be >= 1", field="max_bits")
+            if self.total_bits > self.max_bits:
+                raise ConfigError(
+                    f"layout is {self.total_bits} bits, wider than max_bits="
+                    f"{self.max_bits}",
+                    field="max_bits",
+                )
         if not 0 <= self.node_id <= self.max_node_id:
             raise ConfigError(
                 f"node_id {self.node_id} out of range 0..{self.max_node_id}",
@@ -276,6 +295,7 @@ class SnowflakeConfig:
         clock_backwards: ClockPolicy = "wait",
         max_backwards_ms: int = 10,
         clock: ClockKind = "system",
+        max_bits: int | None = None,
     ) -> SnowflakeConfig:
         """Build a config from a :class:`Layout`.
 
@@ -287,6 +307,7 @@ class SnowflakeConfig:
             clock_backwards: Clock-backwards policy.
             max_backwards_ms: Largest backwards step tolerated.
             clock: Which clock to use.
+            max_bits: Optional cap on the total width (see the field).
 
         Returns:
             A config whose ``layout`` equals ``layout``.
@@ -305,6 +326,7 @@ class SnowflakeConfig:
             clock_backwards=clock_backwards,
             max_backwards_ms=max_backwards_ms,
             clock=clock,
+            max_bits=max_bits,
         )
 
     # -- presets (see snowflakekit.presets) ---------------------------------
@@ -458,7 +480,7 @@ class SnowflakeConfig:
         max_backwards_ms: int = 10,
         clock: ClockKind = "system",
     ) -> SnowflakeConfig:
-        """32-bit demo layout; see :func:`snowflakekit.presets.bits32`."""
+        """31-bit layout for a signed INT; see :func:`snowflakekit.presets.bits32`."""
         from .. import presets
 
         return presets.bits32(

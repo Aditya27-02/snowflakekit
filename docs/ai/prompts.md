@@ -61,7 +61,7 @@ The default `SnowflakeConfig()` is the Twitter layout: 41 time, 5 node, 5 worker
 ```python
 from snowflakekit import SnowflakeConfig, SnowflakeGenerator, presets
 
-# A preset: twitter, sonyflake, discord, instagram, mastodon, js_safe, bits48, bits96, bits32(epoch_ms=...)
+# A preset: twitter, sonyflake, discord, instagram, mastodon, js_safe, bits48, bits96, bits32(epoch_ms=...) (31 bits, fits a signed 32-bit INT)
 gen = SnowflakeGenerator(presets.discord(worker_id=3))
 
 # A custom layout: 41 time / 10 worker / 12 sequence

@@ -217,7 +217,12 @@ def _cmd_layout(args: argparse.Namespace) -> int:
         data["segments"] = [{"kind": s.kind, "bits": s.bits} for s in report.segments]
         data["lifetime"] = str(report.lifetime)
         data["remaining"] = str(report.remaining)
-        for key in ("end_of_life", "int64_safe_until", "js_safe_until"):
+        for key in (
+            "end_of_life",
+            "int32_safe_until",
+            "int64_safe_until",
+            "js_safe_until",
+        ):
             value = data[key]
             data[key] = value.isoformat() if value is not None else None
         data["warnings"] = list(report.warnings)
