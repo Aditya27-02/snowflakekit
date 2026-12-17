@@ -10,13 +10,16 @@ Claiming a slot (:meth:`SqlLeaseProvider.acquire`):
 
 1. One query reads the slot numbers in use for the namespace, with a flag
    that says whether each row is free (released or expired, by the DB clock).
-2. For each free row, lowest first: a conditional ``UPDATE ... WHERE
+2. For each free row, in slot order from a random start (wrapping around,
+   so processes that start together do not all race for one slot): a
+   conditional ``UPDATE ... WHERE
    namespace = ? AND slot = ? AND (owner IS NULL OR expires_at < now)``. A
    row count of 1 means this caller won the row; it then reads ``last_ts`` in
    the same transaction (the ``UPDATE`` holds the row lock).
-3. Otherwise, for the lowest slot numbers with no row: an insert that ignores
-   a primary-key conflict. A row count of 1 means the slot is ours; 0 means
-   another process inserted it first, so the next slot is tried.
+3. Otherwise, for the slot numbers with no row, from the same random start:
+   an insert that ignores a primary-key conflict. A row count of 1 means the
+   slot is ours; 0 means another process inserted it first, so the next slot
+   is tried.
 4. If every candidate was lost to a concurrent acquirer, read again (a few
    rounds), then raise :class:`~snowflakekit.errors.NoWorkerIdAvailableError`.
 
@@ -63,16 +66,19 @@ The driver must report the number of matched rows in ``cursor.rowcount`` for
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import dataclasses
 import functools
+import itertools
 import math
 import os
+import random
 import re
 import socket
 import threading
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 
@@ -94,6 +100,7 @@ if TYPE_CHECKING:
 __all__ = [
     "SQLITE",
     "DBAPIConnection",
+    "SlotRow",
     "SqlDialect",
     "SqlLeaseProvider",
     "SqlStatements",
@@ -159,6 +166,11 @@ class SqlStatements:
         release: ``(ts, ts, namespace, slot, owner)``.
         abandon: ``(namespace, slot, owner)``; frees a row whose claim may
             or may not have committed, leaving ``last_ts`` as it is.
+        list_slots: ``(namespace,)`` -> rows ``(slot, owner, expires_at,
+            last_ts, free)``, ordered by slot.
+        reset: ``(namespace, slot, min_last_ts)``; deletes the row if it
+            is free and its ``last_ts`` (NULL counts as -1) is above
+            ``min_last_ts``.
     """
 
     create_table: str
@@ -169,6 +181,8 @@ class SqlStatements:
     renew: str
     release: str
     abandon: str
+    list_slots: str
+    reset: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +288,15 @@ class SqlDialect:
             abandon=(
                 f"UPDATE {table} SET owner = NULL, expires_at = {now} WHERE {mine}"
             ),
+            list_slots=(
+                "SELECT slot, owner, expires_at, last_ts, "
+                f"CASE WHEN {free} THEN 1 ELSE 0 END FROM {table} "
+                f"WHERE namespace = {p} ORDER BY slot"
+            ),
+            reset=(
+                f"DELETE FROM {table} WHERE namespace = {p} AND slot = {p} "
+                f"AND ({free}) AND COALESCE(last_ts, -1) > {p}"
+            ),
         )
 
 
@@ -293,6 +316,25 @@ SQLITE = SqlDialect(
     insert_prefix="INSERT OR IGNORE INTO",
     insert_suffix="",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class SlotRow:
+    """One row of the lease table, as :meth:`SqlLeaseProvider.slots` reads it.
+
+    Attributes:
+        slot: Slot number.
+        owner: Owner token of the last claim (None once released).
+        expires_at: Deadline as the database returns it (its own type).
+        last_ts: Largest Unix ms stored for the slot, or None.
+        held: True if the row is owned and not expired (by the DB clock).
+    """
+
+    slot: int
+    owner: str | None
+    expires_at: object
+    last_ts: int | None
+    held: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,6 +368,39 @@ def _check_text_len(dialect: SqlDialect, **values: str | None) -> None:
 
 def _default_owner() -> str:
     return f"{socket.gethostname()[:64]}:{os.getpid()}:{uuid.uuid4()}"
+
+
+# OS entropy: an app that calls random.seed() in every worker (or a fork
+# that copies the generator state) must not make them all start alike.
+_RNG = random.SystemRandom()
+
+
+def _random_start(capacity: int) -> int:
+    """First slot of the claim walk."""
+    return _RNG.randrange(capacity)
+
+
+def _claim_order(
+    used: Sequence[tuple[int, bool]], capacity: int
+) -> tuple[list[int], Iterator[int]]:
+    """Free rows, then slots with no row, each walked from one random start.
+
+    ``used`` is ``(slot, is_free)`` per existing row. Starting at a random
+    slot (and wrapping around) spreads processes that start at the same time
+    over different slots, instead of all racing for the lowest one, and
+    makes it unlikely that a slot just skipped is handed back. The missing
+    slots are generated lazily: ``capacity`` can be ``2**31 - 1``.
+    """
+    start = _random_start(capacity)
+    free = sorted(slot for slot, is_free in used if is_free)
+    split = bisect.bisect_left(free, start)
+    taken = {slot for slot, _ in used}
+    missing = (
+        s
+        for s in itertools.chain(range(start, capacity), range(start))
+        if s not in taken
+    )
+    return free[split:] + free[:split], missing
 
 
 class SqlLeaseProvider:
@@ -408,7 +483,9 @@ class SqlLeaseProvider:
     # -- public API -----------------------------------------------------------
 
     def acquire(self, config: SnowflakeConfig) -> Lease:
-        """Claim the lowest free slot.
+        """Claim a free slot, walking the slots from a random start.
+
+        Released or expired rows are tried before slot numbers with no row.
 
         Args:
             config: The generator's config; it sets the number of slots.
@@ -426,11 +503,9 @@ class SqlLeaseProvider:
         ns = self.namespace
         for _ in range(_ACQUIRE_ROUNDS):
             rows = self._run(functools.partial(self._select_slots, capacity))
-            used = {slot for slot, _ in rows}
-            free = [slot for slot, is_free in rows if is_free]
-            missing = (s for s in range(capacity) if s not in used)
-            if not free and len(used) >= capacity:
+            if len(rows) >= capacity and not any(f for _, f in rows):
                 break
+            free, missing = _claim_order(rows, capacity)
             for slot in free:
                 before = self._clock.monotonic()
                 won, last_ts = self._run(
@@ -467,9 +542,11 @@ class SqlLeaseProvider:
         params = (self.ttl_s, ts, ts, token.namespace, token.slot, token.owner)
         count = self._run(lambda cur: self._execute(cur, self._sql.renew, params))
         if count != 1:
+            # The owner token names the host and PID; keep it out of messages
+            # that end up in logs (the slot and namespace identify the row).
             raise LeaseLostError(
                 f"slot {token.slot} of namespace {token.namespace!r} is no longer "
-                f"owned by {token.owner!r}"
+                "owned by this lease"
             )
         return dataclasses.replace(
             lease, expires_at=before + self.ttl_s, ttl_s=self.ttl_s
@@ -491,6 +568,59 @@ class SqlLeaseProvider:
         ts = int(last_timestamp_ms)
         params = (ts, ts, token.namespace, token.slot, token.owner)
         self._run(lambda cur: self._execute(cur, self._sql.release, params))
+
+    def slots(self) -> list[SlotRow]:
+        """Read every row of this namespace, for operators (no lock is taken).
+
+        Returns:
+            The rows, ordered by slot.
+
+        Raises:
+            ProviderError: The database failed (or the table does not exist
+                and ``create_table`` is False).
+        """
+
+        def op(cur: _Cursor) -> list[SlotRow]:
+            cur.execute(self._sql.list_slots, (self.namespace,))
+            return [
+                SlotRow(
+                    slot=int(cast("int", slot)),
+                    owner=None if owner is None else str(owner),
+                    expires_at=expires_at,
+                    last_ts=None if last_ts is None else int(cast("int", last_ts)),
+                    held=not free,
+                )
+                for slot, owner, expires_at, last_ts, free in cur.fetchall()
+            ]
+
+        return self._run(op)
+
+    def reset_slot(self, slot: int, *, min_last_ts: int | None = None) -> bool:
+        """Delete the row of ``slot``, and with it its stored ``last_ts``.
+
+        Only a free row (released or expired) is deleted; a held one is left
+        alone. Use it for a slot whose ``last_ts`` is far in the future (a
+        host with a wrong clock, or a bad write). The stored ``last_ts`` is
+        the floor that keeps the next holder's IDs after the old ones: once
+        it is gone, a holder whose clock is behind can repeat IDs issued
+        earlier under the slot. Pass ``min_last_ts`` to delete only a row
+        whose ``last_ts`` is above it, checked in the same statement.
+
+        Args:
+            slot: Slot number.
+            min_last_ts: Delete only if the stored ``last_ts`` is greater;
+                None deletes any free row.
+
+        Returns:
+            True if a row was deleted; False if it is held, does not exist,
+            or its ``last_ts`` is not above ``min_last_ts``.
+
+        Raises:
+            ProviderError: The database failed.
+        """
+        bound = -2 if min_last_ts is None else int(min_last_ts)
+        params = (self.namespace, int(slot), bound)
+        return self._run(lambda cur: self._execute(cur, self._sql.reset, params)) == 1
 
     # -- internals ------------------------------------------------------------
 

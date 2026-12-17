@@ -423,6 +423,7 @@ def test_lease_manager_fences_while_suspended(
     with pytest.raises(LeaseExpiredError):
         manager.ensure()
     client.resume()  # session survived the blip: same slot again
+    fake_clock.advance(1_000)  # past the backoff after the failed renewal
     again = manager.ensure()
     assert (again.node_id, again.worker_id) == (lease.node_id, lease.worker_id)
     manager.close()
@@ -463,6 +464,7 @@ def test_generator_stops_on_suspend_before_any_deadline(
             gen.next_id()
         client.resume()
         gen.next_id()
+        fake_clock.advance(10_001)  # past the backoff after the failed renewal
         # The server expired the (short) session: a rival takes the only slot.
         client.expire_session(reconnect=False)
         ZooKeeperProvider(started(server), clock=fake_clock).acquire(config)  # type: ignore[arg-type]
@@ -521,6 +523,7 @@ def test_generator_issues_no_ids_after_session_is_gone(
         with pytest.raises(LeaseError):
             gen.next_id()
         client.start()  # new session; the only slot is the rival's
+        fake_clock.advance(1_000)  # past the backoff after the failed acquire
         with pytest.raises(NoWorkerIdAvailableError):
             gen.next_id()
     finally:

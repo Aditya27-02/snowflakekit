@@ -186,6 +186,15 @@ my = MySQLProvider(
 
 Install: `pip install 'snowflakekit[postgres]'` (psycopg 3) or `pip install 'snowflakekit[mysql]'` (PyMySQL). SQLite needs no extra.
 
+`acquire` walks the slots from a random start (free rows first, then slot numbers with no row), so processes that start together spread over the table instead of all racing for slot 0. To see the slots or clear one, use the CLI (SQLite or Postgres):
+
+```bash
+snowflakekit slots list --postgres postgresql://app:secret@db:5432/app   # owner, expiry, last_ts
+snowflakekit slots reset 3 --sqlite /var/lib/app/leases.db              # free slots only
+```
+
+`reset` deletes a free row and its stored `last_ts`, for a host with a wrong clock that left a `last_ts` far in the future. That timestamp is the floor that keeps the next holder's IDs after the old ones, so a row whose `last_ts` is not more than 10 s ahead is refused unless you pass `--force`: without the floor, a host whose clock is behind could issue duplicate IDs. A held slot is always refused. `SnowflakeGenerator` takes `max_floor_ahead_ms`, `max_floor_skips` and `on_suspect_floor` to tune how suspect slots are skipped at acquire.
+
 Limits: every acquire, renew and release opens a connection, so size your connection limit for one connection per generator every `ttl_s / 3` seconds. MySQL needs matched-row counts; `MySQLProvider` sets `CLIENT.FOUND_ROWS` and compares against `UTC_TIMESTAMP(6)`, so session time zones do not matter. If you build `SqlLeaseProvider(connect, dialect=MYSQL)` by hand you must set that flag yourself. The table name is validated and interpolated; every value is a bound parameter.
 
 On MySQL, `namespace` and `owner` are `VARCHAR(255)` with the binary collation `utf8mb4_bin`, so they compare case-sensitively as on Postgres and SQLite, but trailing spaces are ignored (`"a"` and `"a "` are one namespace). A longer value raises `ConfigError` at construction. The `slot` column is a 32-bit `INTEGER`, so at most `2**31 - 1` slots are used even when the layout has more (`bits96` with `target="combined"`). Postgres transactions run at `READ COMMITTED` whatever the server default.

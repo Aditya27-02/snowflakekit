@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
+from unittest import mock
 
 import pytest
 
@@ -434,6 +435,40 @@ async def test_renew_of_lost_row_raises(db: FakeDB, config: SnowflakeConfig) -> 
     with pytest.raises(LeaseLostError):
         await p.renew(lease, 1)
     await p.release(lease, 1)  # idempotent, never LeaseLostError
+
+
+async def test_renew_lost_message_has_no_owner_token(
+    db: FakeDB, config: SnowflakeConfig
+) -> None:
+    p = make(db, owner="host-a:1234:secret")
+    lease = await p.acquire(config)
+    db.responder = respond(renew="UPDATE 0")
+    with pytest.raises(LeaseLostError) as info:
+        await p.renew(lease, 1)
+    assert "secret" not in str(info.value)
+
+
+async def test_acquire_walks_from_a_random_start(db: FakeDB) -> None:
+    config = SnowflakeConfig(node_bits=0, worker_bits=3)  # 8 worker slots
+    db.responder = respond(select_slots=[(0, 0), (1, 1), (2, 1), (3, 0)])
+    p = make(db, owner="me", target="worker")
+    with mock.patch("snowflakekit.providers.sql._random_start", return_value=2):
+        assert (await p.acquire(config)).worker_id == 2
+    db.responder = respond(select_slots=[(0, 0), (1, 1), (2, 0), (3, 0)])
+    with mock.patch("snowflakekit.providers.sql._random_start", return_value=3):
+        assert (await p.acquire(config)).worker_id == 1  # free row, wrapped
+    db.responder = respond(
+        select_slots=[(0, 0), (1, 0), (2, 0), (3, 0)], insert="INSERT 0 1"
+    )
+    with mock.patch("snowflakekit.providers.sql._random_start", return_value=6):
+        assert (await p.acquire(config)).worker_id == 6
+    db.responder = respond(
+        select_slots=[(0, 0), (1, 0), (2, 0), (3, 0)],
+        insert=lambda args: "INSERT 0 1" if args[1] == 4 else "INSERT 0 0",
+    )
+    with mock.patch("snowflakekit.providers.sql._random_start", return_value=6):
+        # 6 and 7 lost to others, then the walk wraps past the rows 0..3.
+        assert (await p.acquire(config)).worker_id == 4
 
 
 async def test_foreign_lease_rejected(db: FakeDB) -> None:

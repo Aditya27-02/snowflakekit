@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Callable
 from types import TracebackType
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 
 from ..core.config import SnowflakeConfig
 from ..core.info import SnowflakeID, parse_with
@@ -63,10 +63,20 @@ class SnowflakeGenerator:
         clock: Time source; defaults to the clock named by ``config.clock``.
         on_clock_skew: Called with ``behind_ms`` when the clock moves backwards.
             It runs outside the lock; its exceptions propagate to the caller.
+        max_floor_ahead_ms: Lease providers only: a slot whose stored last
+            timestamp is further ahead of this host's clock (plus the
+            ``logical`` lead and one time unit) is skipped for another one.
+            None uses the default, 10 s.
+        max_floor_skips: Lease providers only: suspect slots skipped per
+            acquire before ``NoWorkerIdAvailableError``; None uses 3.
+        on_suspect_floor: Lease providers only: called with
+            ``(lease, ahead_ms)`` for each skipped slot, outside every lock;
+            None issues a ``RuntimeWarning`` instead.
 
     Raises:
         ConfigError: Static worker IDs are out of range for the layout.
         TypeError: ``worker_ids`` has an unsupported type.
+        ValueError: ``max_floor_ahead_ms`` or ``max_floor_skips`` is negative.
     """
 
     def __init__(
@@ -76,6 +86,9 @@ class SnowflakeGenerator:
         worker_ids: WorkerIds = None,
         clock: Clock | None = None,
         on_clock_skew: Callable[[int], None] | None = None,
+        max_floor_ahead_ms: int | None = None,
+        max_floor_skips: int | None = None,
+        on_suspect_floor: Callable[[Lease, int], None] | None = None,
     ) -> None:
         cfg = config if config is not None else SnowflakeConfig()
         self._config = cfg
@@ -100,7 +113,20 @@ class SnowflakeGenerator:
         # clock.now_ms take effect on an existing generator.
         self._system_clock = type(self._clock) is SystemClock
 
-        holder, is_static = make_lease_holder(worker_ids, cfg, self._clock)
+        # Only the options given are passed, so a replaced make_lease_holder
+        # with the plain (worker_ids, config, clock) signature still works.
+        lease_options: dict[str, Any] = {
+            name: value
+            for name, value in (
+                ("max_floor_ahead_ms", max_floor_ahead_ms),
+                ("max_floor_skips", max_floor_skips),
+                ("on_suspect_floor", on_suspect_floor),
+            )
+            if value is not None
+        }
+        holder, is_static = make_lease_holder(
+            worker_ids, cfg, self._clock, **lease_options
+        )
         self._holder: LeaseHolder = holder
         self._static = is_static
         # A holder without peek_at() (a third-party LeaseHolder) is checked

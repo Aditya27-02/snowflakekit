@@ -4,8 +4,8 @@
 :func:`~snowflakekit.providers.postgres.PostgresProvider`. It runs the same
 statements on the same table, built by
 :meth:`POSTGRES.statements() <snowflakekit.providers.sql.SqlDialect.statements>`,
-with the same claim order (free rows lowest first, then the lowest missing
-slot numbers), compare-owner renew and release, and ``last_ts`` stored as a
+with the same claim order (free rows, then missing slot numbers, each walked
+from a random start), compare-owner renew and release, and ``last_ts`` stored as a
 maximum. See :mod:`snowflakekit.providers.sql` for the algorithm.
 
 Differences from the DB-API engine:
@@ -58,7 +58,13 @@ from ..errors import (
 from ..runtime.clock import SystemClock
 from .base import Lease, SlotTarget, slot_capacity, split_slot
 from .postgres import POSTGRES
-from .sql import _ACQUIRE_ROUNDS, _SLOT_LIMIT, _default_owner, _SqlToken
+from .sql import (
+    _ACQUIRE_ROUNDS,
+    _SLOT_LIMIT,
+    _claim_order,
+    _default_owner,
+    _SqlToken,
+)
 
 if TYPE_CHECKING:
     from ..core.config import SnowflakeConfig
@@ -160,6 +166,8 @@ class _Statements:
     renew: str
     release: str
     abandon: str
+    list_slots: str
+    reset: str
 
 
 class AsyncPostgresProvider:
@@ -253,7 +261,9 @@ class AsyncPostgresProvider:
     # -- public API -----------------------------------------------------------
 
     async def acquire(self, config: SnowflakeConfig) -> Lease:
-        """Claim the lowest free slot.
+        """Claim a free slot, walking the slots from a random start.
+
+        Released or expired rows are tried before slot numbers with no row.
 
         Args:
             config: The generator's config; it sets the number of slots.
@@ -274,10 +284,9 @@ class AsyncPostgresProvider:
                 lambda c: c.fetch(self._sql.select_slots, ns, capacity)
             )
             slots = [(int(cast("int", r[0])), bool(r[1])) for r in rows]
-            used = {slot for slot, _ in slots}
-            free = [slot for slot, is_free in slots if is_free]
-            if not free and len(used) >= capacity:
+            if len(slots) >= capacity and not any(f for _, f in slots):
                 break
+            free, missing = _claim_order(slots, capacity)
             for slot in free:
                 before = self._clock.monotonic()
                 won, last_ts = await self._claim(
@@ -285,7 +294,7 @@ class AsyncPostgresProvider:
                 )
                 if won:
                     return self._lease(config, slot, owner, before, last_ts)
-            for slot in (s for s in range(capacity) if s not in used):
+            for slot in missing:
                 before = self._clock.monotonic()
                 args = (ns, slot, owner, self.ttl_s)
                 status = await self._claim(
@@ -319,7 +328,7 @@ class AsyncPostgresProvider:
         if _rowcount(status) != 1:
             raise LeaseLostError(
                 f"slot {token.slot} of namespace {token.namespace!r} is no longer "
-                f"owned by {token.owner!r}"
+                "owned by this lease"
             )
         return dataclasses.replace(
             lease, expires_at=before + self.ttl_s, ttl_s=self.ttl_s

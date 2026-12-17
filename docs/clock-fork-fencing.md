@@ -55,7 +55,7 @@ Provider-specific fences add to the time fence. The ZooKeeper provider fences th
 
 ## Handover and the last timestamp
 
-When a holder renews or releases a slot, it stores the largest timestamp it ever issued under that slot. The next holder of the slot receives it in `Lease.last_timestamp_ms` and starts no earlier than the next time unit after it. So even if the new holder's clock is behind the old one's, the new IDs sort after the old ones and never repeat a time unit with the same worker ID.
+When a holder renews or releases a slot, it stores the largest timestamp it ever issued under that slot. The next holder of the slot receives it in `Lease.last_timestamp_ms` and starts no earlier than the next time unit after it. So even if the new holder's clock is behind the old one's, the new IDs sort after the old ones and never repeat a time unit with the same worker ID. A stored timestamp more than 10 s ahead of the local clock (plus the `logical` lead and one time unit) is treated as suspect: the lease manager skips that slot and takes another one, with a `RuntimeWarning`, up to three times. It never issues IDs below a stored floor.
 
 ```python
 from snowflakekit import SnowflakeGenerator

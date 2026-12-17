@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -24,8 +25,10 @@ from snowflakekit.providers.base import Lease, SlotTarget, slot_capacity
 from snowflakekit.providers.sql import (
     SQLITE,
     DBAPIConnection,
+    SlotRow,
     SqlDialect,
     SqlLeaseProvider,
+    _random_start,
 )
 from snowflakekit.testing import FakeClock, provider_conformance
 
@@ -282,6 +285,66 @@ def test_lowest_slot_first_and_reuse(db: Path) -> None:
     assert again.last_timestamp_ms == 7
 
 
+def test_walk_starts_at_a_random_slot_and_wraps(db: Path) -> None:
+    config = SnowflakeConfig(node_bits=0, worker_bits=3)  # 8 slots
+    provider = SqlLeaseProvider(connector(db), target="worker")
+    with mock.patch("snowflakekit.providers.sql._random_start", return_value=5):
+        # No rows: the missing slots are walked from the start.
+        assert provider.acquire(config).worker_id == 5
+        assert provider.acquire(config).worker_id == 6
+        assert provider.acquire(config).worker_id == 7
+        assert provider.acquire(config).worker_id == 0  # wrapped
+    taken = [provider.acquire(config) for _ in range(4)]
+    assert sorted(lease.worker_id for lease in taken) == [1, 2, 3, 4]
+    for lease in taken:
+        if lease.worker_id in (1, 3):
+            provider.release(lease, 1)
+    with mock.patch("snowflakekit.providers.sql._random_start", return_value=2):
+        # Free rows first, from the start: 3 before 1.
+        assert provider.acquire(config).worker_id == 3
+        assert provider.acquire(config).worker_id == 1
+
+
+def test_random_start_spreads_concurrent_acquirers(db: Path) -> None:
+    config = SnowflakeConfig(node_bits=0, worker_bits=6)
+    with mock.patch("snowflakekit.providers.sql._random_start", new=_random_start):
+        provider = SqlLeaseProvider(connector(db), target="worker")
+        first = {provider.acquire(config).worker_id for _ in range(8)}
+    assert len(first) == 8
+    assert first != set(range(8))  # not the lowest slots (p = 1 / C(64, 8))
+
+
+def test_renew_lost_message_has_no_owner_token(db: Path) -> None:
+    provider = SqlLeaseProvider(connector(db), owner="host-a:1234:secret")
+    lease = provider.acquire(SnowflakeConfig())
+    provider.release(lease, 1)
+    with pytest.raises(LeaseLostError) as info:
+        provider.renew(lease, 2)
+    assert "host-a" not in str(info.value)
+    assert "secret" not in str(info.value)
+
+
+def test_slots_lists_rows_and_reset_deletes_only_free_ones(db: Path) -> None:
+    config = SnowflakeConfig(node_bits=0, worker_bits=2)
+    provider = SqlLeaseProvider(connector(db), target="worker", owner="me")
+    a = provider.acquire(config)
+    b = provider.acquire(config)
+    provider.release(b, 9_000)
+    listed = provider.slots()
+    assert [(r.slot, r.owner, r.last_ts, r.held) for r in listed] == [
+        (0, "me", None, True),
+        (1, None, 9_000, False),
+    ]
+    assert all(isinstance(r, SlotRow) and r.expires_at for r in listed)
+    assert provider.reset_slot(0) is False  # held
+    assert provider.reset_slot(1) is True
+    assert provider.reset_slot(1) is False  # gone
+    assert [r.slot for r in provider.slots()] == [0]
+    again = provider.acquire(config)
+    assert again.worker_id == 1 and again.last_timestamp_ms is None
+    provider.release(a, 1)
+
+
 def test_namespaces_are_independent(db: Path) -> None:
     config = SnowflakeConfig(node_bits=0, worker_bits=0)
     a = SqlLeaseProvider(connector(db), namespace="a", target="worker")
@@ -417,3 +480,27 @@ def test_bad_dialects() -> None:
 
 def test_repr(db: Path) -> None:
     assert "sqlite" in repr(SqlLeaseProvider(connector(db)))
+
+
+def test_reset_slot_with_min_last_ts_is_atomic(db: Path) -> None:
+    config = SnowflakeConfig(node_bits=0, worker_bits=2)
+    provider = SqlLeaseProvider(connector(db), target="worker")
+    a, b = provider.acquire(config), provider.acquire(config)
+    provider.release(a, 1_000)
+    provider.release(b, 5_000)
+    assert provider.reset_slot(0, min_last_ts=1_000) is False  # not above
+    assert provider.reset_slot(1, min_last_ts=1_000) is True
+    assert provider.reset_slot(0, min_last_ts=999) is True
+    c = provider.acquire(config)  # never used; released with last_ts 0
+    provider.release(c, 0)
+    assert provider.reset_slot(c.worker_id, min_last_ts=0) is False
+
+
+def test_random_start_ignores_random_seed() -> None:
+    import random
+
+    starts = set()
+    for _ in range(20):
+        random.seed(42)  # an app reseeding in every worker
+        starts.add(_random_start(2**20))
+    assert len(starts) > 1

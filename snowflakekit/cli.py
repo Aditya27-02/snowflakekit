@@ -4,15 +4,24 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
 import json
+import pathlib
+import sqlite3
 import sys
+import time
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from . import encoding, presets
 from .core.config import SnowflakeConfig
 from .core.info import parse
 from .errors import SnowflakeError
 from .runtime.generator import SnowflakeGenerator
+from .runtime.lease import DEFAULT_MAX_FLOOR_AHEAD_MS as _SUSPECT_AHEAD_MS
+
+if TYPE_CHECKING:
+    from .providers.sql import SlotRow, SqlLeaseProvider
 
 __all__ = ["main"]
 
@@ -101,7 +110,43 @@ def _build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("layout", help="describe a layout")
     _add_layout_args(p)
     p.add_argument("--json", action="store_true", help="print JSON")
+
+    p = sub.add_parser("slots", help="list or reset worker-ID slots of a SQL table")
+    slots = p.add_subparsers(dest="slots_command", required=True, parser_class=_Parser)
+    s = slots.add_parser("list", help="list slots: owner, expiry, last timestamp")
+    _add_slot_backend_args(s)
+    s.add_argument("--json", action="store_true", help="print JSON")
+    s = slots.add_parser(
+        "reset",
+        help="delete a free slot's row whose last timestamp is far in the future",
+        description="Delete the row of a free (released or expired) slot, and "
+        "with it the stored last timestamp, when that timestamp is more than "
+        f"{_SUSPECT_AHEAD_MS // 1000} s ahead of this host's clock (a host with "
+        "a wrong clock, or a bad write). The stored timestamp is the floor "
+        "that keeps the next holder's IDs after the old ones: without it, a "
+        "host whose clock is behind could issue duplicate IDs. So a slot "
+        "with a plausible timestamp is refused unless --force is given, and "
+        "a held slot is always refused.",
+    )
+    s.add_argument("slot", type=int)
+    s.add_argument(
+        "--force",
+        action="store_true",
+        help="reset even if the stored timestamp is not in the future "
+        "(risks duplicate IDs from a host whose clock is behind)",
+    )
+    _add_slot_backend_args(s)
     return parser
+
+
+def _add_slot_backend_args(parser: argparse.ArgumentParser) -> None:
+    backend = parser.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--sqlite", metavar="PATH", help="SQLite database file")
+    backend.add_argument(
+        "--postgres", metavar="CONNINFO", help="libpq connection string or URL"
+    )
+    parser.add_argument("--table", default="snowflakekit_workers")
+    parser.add_argument("--namespace", default="default")
 
 
 _DEFAULT_PRESET = "default"
@@ -232,12 +277,101 @@ def _cmd_layout(args: argparse.Namespace) -> int:
     return 0
 
 
+def _slot_provider(args: argparse.Namespace) -> SqlLeaseProvider:
+    from .providers.sql import SqlLeaseProvider
+
+    if args.postgres is not None:
+        from .providers.postgres import PostgresProvider
+
+        return PostgresProvider(
+            args.postgres,
+            table=args.table,
+            namespace=args.namespace,
+            create_table=False,
+        )
+    # mode=rw: a mistyped path fails instead of creating an empty database.
+    uri = f"{pathlib.Path(args.sqlite).absolute().as_uri()}?mode=rw"
+    return SqlLeaseProvider(
+        lambda: sqlite3.connect(uri, uri=True, isolation_level=None),
+        table=args.table,
+        namespace=args.namespace,
+        create_table=False,
+    )
+
+
+def _iso_ms(ms: int | None) -> str | None:
+    if ms is None:
+        return None
+    try:
+        dt = datetime.datetime.fromtimestamp(ms / 1000, tz=datetime.UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return dt.isoformat(timespec="milliseconds")
+
+
+def _slot_dict(row: SlotRow) -> dict[str, object]:
+    return {
+        "slot": row.slot,
+        "held": row.held,
+        "owner": row.owner,
+        "expires_at": None if row.expires_at is None else str(row.expires_at),
+        "last_ts": row.last_ts,
+        "last_ts_utc": _iso_ms(row.last_ts),
+    }
+
+
+def _now_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def _cmd_reset(provider: SqlLeaseProvider, slot: int, force: bool) -> int:
+    min_last_ts = None if force else _now_ms() + _SUSPECT_AHEAD_MS
+    if provider.reset_slot(slot, min_last_ts=min_last_ts):
+        print(f"slot {slot} reset")
+        return 0
+    row = next((r for r in provider.slots() if r.slot == slot), None)
+    if row is None:
+        reason = "has no row"
+    elif row.held:
+        reason = "is held"
+    else:
+        reason = (
+            f"has last_ts={row.last_ts}, not more than "
+            f"{_SUSPECT_AHEAD_MS // 1000} s ahead of this host's clock; the "
+            "floor guards against duplicate IDs (use --force to reset anyway)"
+        )
+    print(
+        f"snowflakekit: error: slot {slot} {reason}; nothing was reset",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def _cmd_slots(args: argparse.Namespace) -> int:
+    provider = _slot_provider(args)
+    if args.slots_command == "reset":
+        return _cmd_reset(provider, args.slot, args.force)
+    rows = [_slot_dict(row) for row in provider.slots()]
+    if args.json:
+        _dump(rows)
+        return 0
+    for row in rows:
+        state = "held" if row["held"] else "free"
+        print(
+            f"{row['slot']}\t{state}\towner={row['owner']}\t"
+            f"expires_at={row['expires_at']}\tlast_ts={row['last_ts']}"
+            f" ({row['last_ts_utc']})"
+        )
+    return 0
+
+
 _COMMANDS = {
     "inspect": _cmd_inspect,
     "generate": _cmd_generate,
     "encode": _cmd_encode,
     "decode": _cmd_decode,
     "layout": _cmd_layout,
+    "slots": _cmd_slots,
 }
 
 

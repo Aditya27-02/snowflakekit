@@ -12,7 +12,12 @@ import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol, cast
 
-from ..errors import LeaseExpiredError, LeaseLostError
+from ..errors import (
+    LeaseExpiredError,
+    LeaseLostError,
+    NoWorkerIdAvailableError,
+    ProviderError,
+)
 from ..providers.base import (
     Lease,
     WorkerIdProvider,
@@ -206,10 +211,29 @@ class _Current:
 
 
 _live_managers: weakref.WeakSet[LeaseManager] = weakref.WeakSet()
+# Shielded releases still running after their caller was cancelled.
+_background: set[asyncio.Future[None]] = set()
+
+
+def _forget_release(task: asyncio.Future[None]) -> None:
+    """Drop a finished background release and consume its error."""
+    _background.discard(task)
+    if not task.cancelled():
+        task.exception()
 
 
 # close() waits at least this long (or ttl_s, if longer) for the heartbeat.
 _CLOSE_TIMEOUT_MIN_S = 5.0
+
+# A slot whose stored last timestamp is further ahead of the local wall clock
+# than this (plus the config's logical lead and one time unit) is skipped at
+# acquire. Hosts kept in sync by NTP differ by milliseconds; a floor 10 s in
+# the future means a broken clock or a bad write, and installing it would
+# stop ID generation until the clock caught up (forever, for a far-future
+# value). Skipping the slot costs one extra acquire.
+DEFAULT_MAX_FLOOR_AHEAD_MS = 10_000
+# Suspect slots skipped per acquire before giving up.
+DEFAULT_MAX_FLOOR_SKIPS = 3
 
 
 def _close_all_at_exit() -> None:
@@ -292,7 +316,23 @@ class LeaseManager:
     expiring lease, never when ``heartbeat=False``, and holds only a weak
     reference to the manager. A failed renewal keeps the old lease (it still
     fences at its deadline); a :class:`~snowflakekit.errors.LeaseLostError`
-    drops it at once.
+    drops it at once. When :meth:`ensure` finds the lease fenced and its own
+    renewal fails, later calls raise
+    :class:`~snowflakekit.errors.LeaseExpiredError` without contacting the
+    backend for a short backoff (a quarter of the renew interval); the first
+    call after it tries again. So an outage costs the backend one request per
+    backoff, not one per ID request.
+
+    Suspect floors: a newly acquired lease whose ``last_timestamp_ms`` is more
+    than ``max_floor_ahead_ms`` (plus the ``logical`` lead and one time unit)
+    ahead of ``clock.now_ms()`` is not installed, since its floor would stop
+    every ID until the wall clock got there. The manager keeps holding it
+    while it acquires again, so the provider cannot hand back the same slot,
+    then releases every skipped lease (``last_ts`` is stored as a maximum, so
+    the floor stays). Each skip is reported to ``on_suspect_floor``, or as a
+    ``RuntimeWarning`` without one. After ``max_floor_skips`` suspect slots
+    in a row it raises :class:`~snowflakekit.errors.NoWorkerIdAvailableError`.
+    IDs are never issued below a stored floor: the slot is skipped instead.
 
     Args:
         provider: The worker-ID provider.
@@ -302,6 +342,15 @@ class LeaseManager:
         on_renew_failure: Called with the error of each failed renewal,
             outside the manager's lock. Errors it raises are turned into a
             ``RuntimeWarning``.
+        max_floor_ahead_ms: Clock skew tolerated between the stored floor of
+            a slot and the local wall clock before the slot is skipped.
+        max_floor_skips: Suspect slots skipped per acquire before giving up.
+        on_suspect_floor: Called with ``(lease, ahead_ms)`` for each skipped
+            slot, outside the manager's lock; None issues a
+            ``RuntimeWarning``. Errors it raises become a ``RuntimeWarning``.
+
+    Raises:
+        ValueError: ``max_floor_ahead_ms`` or ``max_floor_skips`` is negative.
     """
 
     def __init__(
@@ -312,7 +361,14 @@ class LeaseManager:
         *,
         heartbeat: bool = True,
         on_renew_failure: Callable[[BaseException], None] | None = None,
+        max_floor_ahead_ms: int = DEFAULT_MAX_FLOOR_AHEAD_MS,
+        max_floor_skips: int = DEFAULT_MAX_FLOOR_SKIPS,
+        on_suspect_floor: Callable[[Lease, int], None] | None = None,
     ) -> None:
+        if max_floor_ahead_ms < 0:
+            raise ValueError("max_floor_ahead_ms must be >= 0")
+        if max_floor_skips < 0:
+            raise ValueError("max_floor_skips must be >= 0")
         self._provider = provider
         self._config = config
         self._clock = clock
@@ -321,6 +377,10 @@ class LeaseManager:
         self._system_clock = type(clock) is SystemClock
         self._heartbeat = heartbeat
         self._on_renew_failure = on_renew_failure
+        self._on_suspect_floor = on_suspect_floor
+        self._max_floor_skips = max_floor_skips
+        lead_ms = config.max_backwards_ms if config.clock_backwards == "logical" else 0
+        self._floor_bound_ms = max_floor_ahead_ms + lead_ms + config.time_unit_ms
         self._is_async = is_async_provider(provider)
         fenced = getattr(provider, "lease_fenced", None)
         self._lease_fenced: Callable[[Lease], bool] | None = (
@@ -337,6 +397,12 @@ class LeaseManager:
         self._min_fence_s = _min_fence_s(config)
         self._pid = os.getpid()
         self._interval: float = 1.0
+        # clock.monotonic() before which ensure() does not retry a renewal
+        # or acquire that just failed (guarded by the lock of the sync or
+        # async path).
+        self._renew_retry_at = 0.0
+        # The acquire error that started the backoff while no lease is held.
+        self._acquire_error: BaseException | None = None
         self._lock = threading.Lock()
         self._alock: asyncio.Lock | None = None
         self._alock_loop: asyncio.AbstractEventLoop | None = None
@@ -425,7 +491,126 @@ class LeaseManager:
         cur = _Current(lease, before[0], before[1], self._min_fence_s)
         if cur.renew_every is not None and cur.renew_every > 0:
             self._interval = cur.renew_every
+        self._renew_retry_at = 0.0
+        self._acquire_error = None
         self._cur = cur
+
+    def _floor_ahead(self, lease: Lease) -> int | None:
+        """How far ``lease``'s floor is ahead of the wall clock, if suspect."""
+        last_ts = lease.last_timestamp_ms
+        if last_ts is None:
+            return None
+        ahead = last_ts - self._clock.now_ms()
+        return ahead if ahead > self._floor_bound_ms else None
+
+    def _too_many_skips(self) -> NoWorkerIdAvailableError:
+        return NoWorkerIdAvailableError(
+            f"skipped {self._max_floor_skips + 1} worker-ID slots whose stored "
+            "last timestamp is far ahead of this host's clock; check the "
+            "clocks, or reset the slots (see 'snowflakekit slots')"
+        )
+
+    def _report_skips(self, skipped: list[tuple[Lease, int]]) -> None:
+        """Report skipped suspect slots (caller holds no lock)."""
+        for lease, ahead in skipped:
+            if self._on_suspect_floor is None:
+                warnings.warn(
+                    f"skipped worker-ID slot (node {lease.node_id}, worker "
+                    f"{lease.worker_id}): its stored last timestamp is {ahead} ms "
+                    "ahead of this host's clock",
+                    RuntimeWarning,
+                    stacklevel=4,
+                )
+                continue
+            try:
+                self._on_suspect_floor(lease, ahead)
+            except Exception as exc:
+                warnings.warn(
+                    f"on_suspect_floor raised {exc!r}", RuntimeWarning, stacklevel=4
+                )
+
+    def _backing_off(self) -> bool:
+        """True while ensure() must not contact the backend (lock held)."""
+        return self._clock.monotonic() < self._renew_retry_at
+
+    def _back_off(self) -> None:
+        """Start the backoff after a failed request (lock held).
+
+        Set after a failed renewal, a renewal or acquire that arrived
+        already fenced, and a failed acquire; cleared by any lease install.
+        """
+        self._renew_retry_at = self._clock.monotonic() + self._interval / 4
+
+    def _backoff_error(self) -> Exception:
+        """The error ensure() raises inside the backoff, with no I/O."""
+        if self._cur is not None:
+            return LeaseExpiredError(
+                "worker-ID lease is fenced and its last renewal failed moments "
+                "ago; no IDs until the backend answers"
+            )
+        cause = self._acquire_error
+        cls = (
+            NoWorkerIdAvailableError
+            if isinstance(cause, NoWorkerIdAvailableError)
+            else ProviderError
+        )
+        error = cls(
+            f"worker-ID acquire failed moments ago ({cause}); retrying after a "
+            "short backoff"
+        )
+        error.__cause__ = cause
+        return error
+
+    def _closed_after_acquire(self, lease: Lease) -> RuntimeError:
+        """Release ``lease`` acquired while close() ran (lock held)."""
+        self._release_all([lease])
+        return RuntimeError("LeaseManager is closed")
+
+    async def _aclosed_after_acquire(self, lease: Lease) -> RuntimeError:
+        """Async :meth:`_closed_after_acquire`."""
+        await self._arelease_all([lease])
+        return RuntimeError("LeaseManager is closed")
+
+    def _release_all(self, leases: list[Lease]) -> None:
+        """Best-effort release of every lease, even if one is interrupted.
+
+        Provider errors are swallowed; the first ``BaseException`` (for
+        example ``KeyboardInterrupt``) is raised after the loop.
+        """
+        provider = cast("WorkerIdProvider", self._provider)
+        interrupted: BaseException | None = None
+        for lease in leases:
+            try:
+                provider.release(lease, self._backend_ts())
+            except Exception:
+                pass
+            except BaseException as exc:
+                if interrupted is None:
+                    interrupted = exc
+        if interrupted is not None:
+            raise interrupted
+
+    async def _arelease_all(self, leases: list[Lease]) -> None:
+        """Async :meth:`_release_all`; each release is shielded.
+
+        A cancelled release keeps running in the background, so a second
+        cancellation cannot leave a slot held until its TTL.
+        """
+        provider = cast("AsyncWorkerIdProvider", self._provider)
+        interrupted: BaseException | None = None
+        for lease in leases:
+            task = asyncio.ensure_future(provider.release(lease, self._backend_ts()))
+            _background.add(task)
+            task.add_done_callback(_forget_release)
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                pass
+            except BaseException as exc:
+                if interrupted is None:
+                    interrupted = exc
+        if interrupted is not None:
+            raise interrupted
 
     def _fenced_lease(self) -> Lease | None:
         """Like :meth:`peek` but also None when closed."""
@@ -498,6 +683,7 @@ class LeaseManager:
         provider = cast("WorkerIdProvider", self._provider)
         self._check_fork()
         failure: BaseException | None = None
+        skipped: list[tuple[Lease, int]] = []
         try:
             with self._lock:
                 self._check_open()
@@ -506,6 +692,8 @@ class LeaseManager:
                     return lease
                 cur = self._cur
                 if cur is not None:
+                    if self._backing_off():
+                        raise self._backoff_error()
                     before = self._before()
                     try:
                         renewed = provider.renew(cur.lease, self._backend_ts())
@@ -517,6 +705,7 @@ class LeaseManager:
                     except Exception as exc:
                         self._renew_failures += 1
                         failure = exc
+                        self._back_off()
                         raise LeaseExpiredError(
                             "worker-ID lease is fenced and its renewal failed; "
                             "no IDs until the backend answers"
@@ -524,19 +713,60 @@ class LeaseManager:
                     else:
                         self._install(renewed, before, new=False)
                         return self._checked()
-                before = self._before()
-                acquired = provider.acquire(self._config)
+                elif self._backing_off():
+                    raise self._backoff_error()
+                try:
+                    acquired, before = self._acquire(provider, skipped)
+                except Exception as exc:
+                    if not isinstance(exc, RuntimeError):
+                        self._acquire_error = exc
+                        self._back_off()
+                    raise
+                if self._closed or self._abandoned:
+                    raise self._closed_after_acquire(acquired)
                 self._install(acquired, before, new=True)
                 self._start_thread()
                 return self._checked()
         finally:
             if failure is not None:
                 self._report_failure(failure)
+            if skipped:
+                self._report_skips(skipped)
+
+    def _acquire(
+        self, provider: WorkerIdProvider, skipped: list[tuple[Lease, int]]
+    ) -> tuple[Lease, tuple[float, int]]:
+        """Acquire a lease whose floor is plausible (caller holds the lock).
+
+        A suspect lease is held while the next acquire runs, so the provider
+        cannot return its slot again; all of them are released at the end.
+        Each one is appended to ``skipped`` for the caller to report.
+        """
+        held: list[Lease] = []
+        try:
+            for _ in range(self._max_floor_skips + 1):
+                if held and (self._closed or self._abandoned):
+                    raise RuntimeError("LeaseManager is closed")
+                before = self._before()
+                lease = provider.acquire(self._config)
+                ahead = self._floor_ahead(lease)
+                if ahead is None:
+                    return lease, before
+                held.append(lease)
+                skipped.append((lease, ahead))
+            raise self._too_many_skips()
+        finally:
+            self._release_all(held)
 
     def _checked(self) -> Lease:
-        """Return the installed lease, or raise if it is already fenced."""
+        """Return the installed lease, or raise if it is already fenced.
+
+        A lease that arrives fenced starts the backoff, so a slow backend
+        gets one request per backoff rather than one per caller.
+        """
         lease = self.peek()
         if lease is None:
+            self._back_off()
             raise LeaseExpiredError(
                 "worker-ID lease arrived inside its fence window (backend too "
                 "slow for ttl_s, or ttl_s / 5 shorter than one time unit)"
@@ -723,6 +953,8 @@ class LeaseManager:
         self._thread = None
         self._task = None
         self._cur = None
+        self._renew_retry_at = 0.0
+        self._acquire_error = None
 
     # -- async path ----------------------------------------------------------
 
@@ -754,6 +986,7 @@ class LeaseManager:
         self._check_fork()
         self._loop = asyncio.get_running_loop()
         failure: BaseException | None = None
+        skipped: list[tuple[Lease, int]] = []
         try:
             async with self._async_lock():
                 self._check_open()
@@ -763,6 +996,8 @@ class LeaseManager:
                     return lease
                 cur = self._cur
                 if cur is not None:
+                    if self._backing_off():
+                        raise self._backoff_error()
                     before = self._before()
                     try:
                         renewed = await provider.renew(cur.lease, self._backend_ts())
@@ -774,6 +1009,7 @@ class LeaseManager:
                     except Exception as exc:
                         self._renew_failures += 1
                         failure = exc
+                        self._back_off()
                         raise LeaseExpiredError(
                             "worker-ID lease is fenced and its renewal failed; "
                             "no IDs until the backend answers"
@@ -782,14 +1018,45 @@ class LeaseManager:
                         self._install(renewed, before, new=False)
                         self._start_task()
                         return self._checked()
-                before = self._before()
-                acquired = await provider.acquire(self._config)
+                elif self._backing_off():
+                    raise self._backoff_error()
+                try:
+                    acquired, before = await self._aacquire(provider, skipped)
+                except Exception as exc:
+                    if not isinstance(exc, RuntimeError):
+                        self._acquire_error = exc
+                        self._back_off()
+                    raise
+                if self._closed or self._abandoned:
+                    raise await self._aclosed_after_acquire(acquired)
                 self._install(acquired, before, new=True)
                 self._start_task()
                 return self._checked()
         finally:
             if failure is not None:
                 self._report_failure(failure)
+            if skipped:
+                self._report_skips(skipped)
+
+    async def _aacquire(
+        self, provider: AsyncWorkerIdProvider, skipped: list[tuple[Lease, int]]
+    ) -> tuple[Lease, tuple[float, int]]:
+        """Async :meth:`_acquire` (caller holds the async lock)."""
+        held: list[Lease] = []
+        try:
+            for _ in range(self._max_floor_skips + 1):
+                if held and (self._closed or self._abandoned):
+                    raise RuntimeError("LeaseManager is closed")
+                before = self._before()
+                lease = await provider.acquire(self._config)
+                ahead = self._floor_ahead(lease)
+                if ahead is None:
+                    return lease, before
+                held.append(lease)
+                skipped.append((lease, ahead))
+            raise self._too_many_skips()
+        finally:
+            await self._arelease_all(held)
 
     def bind_loop(self) -> None:
         """Restart the async heartbeat on the running loop if it runs elsewhere.
@@ -898,9 +1165,17 @@ class LeaseManager:
 
 
 def make_lease_holder(
-    worker_ids: WorkerIds, config: SnowflakeConfig, clock: Clock
+    worker_ids: WorkerIds,
+    config: SnowflakeConfig,
+    clock: Clock,
+    *,
+    max_floor_ahead_ms: int = DEFAULT_MAX_FLOOR_AHEAD_MS,
+    max_floor_skips: int = DEFAULT_MAX_FLOOR_SKIPS,
+    on_suspect_floor: Callable[[Lease, int], None] | None = None,
 ) -> tuple[LeaseHolder, bool]:
     """Build the lease holder for a generator's ``worker_ids`` argument.
+
+    The keyword arguments go to :class:`LeaseManager`; static IDs ignore them.
 
     Returns:
         ``(holder, is_static)``: a :class:`StaticLeaseManager` for static IDs,
@@ -911,4 +1186,12 @@ def make_lease_holder(
         if not isinstance(provider, WorkerIdProvider):  # pragma: no cover
             raise TypeError("static worker IDs need a synchronous provider")
         return StaticLeaseManager(provider, config), True
-    return LeaseManager(provider, config, clock), False
+    manager = LeaseManager(
+        provider,
+        config,
+        clock,
+        max_floor_ahead_ms=max_floor_ahead_ms,
+        max_floor_skips=max_floor_skips,
+        on_suspect_floor=on_suspect_floor,
+    )
+    return manager, False

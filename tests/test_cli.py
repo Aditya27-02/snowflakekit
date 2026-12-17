@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
+from pathlib import Path
+from typing import Any
+from unittest import mock
 
 import pytest
 
@@ -213,3 +217,132 @@ def test_module_entry_point() -> None:
     )
     assert result.returncode == 0
     assert result.stdout.strip() == "ff"
+
+
+# -- slots ------------------------------------------------------------------------
+
+
+def _slot_db(tmp_path: Path) -> tuple[str, Any]:
+    from snowflakekit.providers.sql import SqlLeaseProvider
+
+    path = tmp_path / "leases.db"
+    provider = SqlLeaseProvider(
+        lambda: sqlite3.connect(path, isolation_level=None),
+        target="worker",
+        owner="me",
+    )
+    return str(path), provider
+
+
+def test_slots_list_and_reset(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    config = SnowflakeConfig(node_bits=0, worker_bits=2)
+    path, provider = _slot_db(tmp_path)
+    with mock.patch("snowflakekit.providers.sql._random_start", return_value=0):
+        provider.acquire(config)
+        free = provider.acquire(config)
+    provider.release(free, 4_102_444_800_000)  # 2100-01-01
+    code, out, _ = _run(capsys, "slots", "list", "--sqlite", path, "--json")
+    assert code == 0
+    data = json.loads(out)
+    assert [(r["slot"], r["held"], r["owner"], r["last_ts"]) for r in data] == [
+        (0, True, "me", None),
+        (1, False, None, 4_102_444_800_000),
+    ]
+    assert data[1]["last_ts_utc"] == "2100-01-01T00:00:00.000+00:00"
+    assert data[0]["last_ts_utc"] is None
+    code, out, _ = _run(capsys, "slots", "list", "--sqlite", path)
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[0].startswith("0\theld\towner=me\t")
+    assert lines[1].startswith("1\tfree\towner=None\t")
+    assert "2100-01-01" in lines[1]
+
+    code, _, err = _run(capsys, "slots", "reset", "0", "--sqlite", path)
+    assert code == 1
+    assert "slot 0 is held" in err
+    code, _, err = _run(capsys, "slots", "reset", "0", "--sqlite", path, "--force")
+    assert code == 1 and "slot 0 is held" in err  # --force never frees a holder
+    code, out, _ = _run(capsys, "slots", "reset", "1", "--sqlite", path)
+    assert code == 0 and out.strip() == "slot 1 reset"
+    assert [r.slot for r in provider.slots()] == [0]
+    code, _, err = _run(capsys, "slots", "reset", "1", "--sqlite", path)
+    assert code == 1 and "slot 1 has no row" in err
+
+
+def test_slots_reset_refuses_a_plausible_floor_without_force(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    import time
+
+    config = SnowflakeConfig(node_bits=0, worker_bits=2)
+    path, provider = _slot_db(tmp_path)
+    lease = provider.acquire(config)
+    slot = lease.worker_id
+    now_ms = time.time_ns() // 1_000_000
+    provider.release(lease, now_ms + 5_000)  # within the 10 s skew bound
+    code, _, err = _run(capsys, "slots", "reset", str(slot), "--sqlite", path)
+    assert code == 1
+    assert "--force" in err and "duplicate" in err
+    assert [r.slot for r in provider.slots()] == [slot]
+    code, out, _ = _run(
+        capsys, "slots", "reset", str(slot), "--sqlite", path, "--force"
+    )
+    assert code == 0 and out.strip() == f"slot {slot} reset"
+    assert provider.slots() == []
+
+
+def test_slots_namespace_and_table_options(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    path, provider = _slot_db(tmp_path)
+    provider.acquire(SnowflakeConfig())
+    code, out, _ = _run(
+        capsys, "slots", "list", "--sqlite", path, "--namespace", "other", "--json"
+    )
+    assert code == 0 and json.loads(out) == []
+    code, _, err = _run(
+        capsys, "slots", "list", "--sqlite", path, "--table", "missing_table"
+    )
+    assert code == 1 and "missing_table" in err
+
+
+def test_slots_missing_sqlite_file_is_not_created(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    path = tmp_path / "nope.db"
+    code, _, err = _run(capsys, "slots", "list", "--sqlite", str(path))
+    assert code == 1 and "unable to open" in err
+    assert not path.exists()
+
+
+def test_slots_needs_a_backend(capsys: pytest.CaptureFixture[str]) -> None:
+    code, _, err = _run(capsys, "slots", "list")
+    assert code == 2 and "--sqlite" in err
+
+
+def test_slots_postgres_uses_the_postgres_factory(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _, provider = _slot_db(tmp_path)
+    provider.acquire(SnowflakeConfig())
+    seen: dict[str, Any] = {}
+
+    def fake_factory(conninfo: str, **kwargs: Any) -> Any:
+        seen.update(conninfo=conninfo, **kwargs)
+        return provider
+
+    # By name: some tests re-import the module, so look it up in sys.modules
+    # the way the CLI's import does.
+    with mock.patch("snowflakekit.providers.postgres.PostgresProvider", fake_factory):
+        code, out, _ = _run(
+            capsys, "slots", "list", "--postgres", "postgresql://db/app", "--json"
+        )
+    assert code == 0 and len(json.loads(out)) == 1
+    assert seen == {
+        "conninfo": "postgresql://db/app",
+        "table": "snowflakekit_workers",
+        "namespace": "default",
+        "create_table": False,
+    }

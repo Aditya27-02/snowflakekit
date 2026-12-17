@@ -8,6 +8,7 @@ import threading
 import time
 import warnings
 from collections.abc import Callable
+from unittest import mock
 
 import pytest
 
@@ -26,6 +27,8 @@ from snowflakekit.testing import FakeClock, MemoryProvider, MemoryRegistry
 
 TTL = 30.0  # heartbeat every 10 s, fence 6 s before expiry
 HEARTBEAT_NAME = "snowflakekit-lease-heartbeat"
+# ensure() does not retry a failed renewal for a quarter of the renew interval.
+BACKOFF_MS = TTL / 3 / 4 * 1000
 
 
 @pytest.fixture
@@ -194,6 +197,9 @@ def test_acquire_errors_propagate(
         c.ensure()
     assert c.generation == 0 and c.peek() is None
     a.close()
+    with pytest.raises(NoWorkerIdAvailableError, match="moments ago"):
+        c.ensure()  # backoff after the failed acquire, no request
+    fake_clock.advance(250)  # a quarter of the 1 s interval before any lease
     assert c.ensure() is not None
     b.close()
     c.close()
@@ -309,7 +315,10 @@ def test_recovery_after_short_outage_keeps_the_same_lease(
     fake_clock.advance(25_000)  # in the fence window, before expiry
     with pytest.raises(LeaseExpiredError):
         m.ensure()
+    with pytest.raises(LeaseExpiredError, match="moments ago"):
+        m.ensure()  # inside the backoff: no second request
     inner.fail_renew = False
+    fake_clock.advance(BACKOFF_MS)
     renewed = m.ensure()
     assert _slot(renewed) == _slot(lease)
     assert m.generation == 1
@@ -331,6 +340,7 @@ def test_recovery_after_long_outage_acquires_a_new_lease(
     with pytest.raises(LeaseExpiredError):
         m.ensure()
     inner.fail_renew = False
+    fake_clock.advance(BACKOFF_MS)
     fresh = m.ensure()  # renew -> LeaseLostError -> acquire
     assert m.generation == 2
     assert fresh.last_timestamp_ms == 5_000
@@ -416,6 +426,10 @@ def test_renew_slower_than_fence_window_is_never_handed_out(
         m.ensure()
     assert m.peek() is None
     provider.renew_latency_s = 0.0
+    with pytest.raises(LeaseExpiredError, match="moments ago"):
+        m.ensure()  # the fenced arrival started the backoff
+    assert provider.renews == 1
+    fake_clock.advance(BACKOFF_MS)
     assert m.ensure() is m.peek() is not None
     assert m.generation == 1
     m.close()
@@ -660,6 +674,7 @@ async def test_async_provider_path(
 
     inner.fail_renew = False
     registry.expire(lease)
+    fake_clock.advance(BACKOFF_MS)
     fresh = await m.aensure()  # renew -> LeaseLostError -> acquire
     assert m.generation == 2
     assert fresh.last_timestamp_ms == 4_000
@@ -1068,3 +1083,589 @@ def test_close_join_timeout_warns_and_still_releases(
         assert registry.holder(_slot(lease)) is None
     finally:
         provider.renew_gate.set()
+
+
+# -- suspect floors (a stored last_ts far ahead of the local clock) --------------
+
+TEN_YEARS_MS = 10 * 365 * 86_400_000
+
+
+def _poison(registry: MemoryRegistry, config: SnowflakeConfig, ahead_ms: int) -> int:
+    """Store a last_ts ``ahead_ms`` in the future for the lowest free slot."""
+    provider = registry.provider(ttl_s=TTL)
+    lease = provider.acquire(config)
+    provider.release(lease, registry.clock.now_ms() + ahead_ms)
+    return _slot(lease)
+
+
+def test_suspect_floor_is_skipped_for_another_slot(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    bad = _poison(registry, config, TEN_YEARS_MS)
+    stored = registry.last_timestamp(bad)
+    seen: list[tuple[Lease, int]] = []
+    m = LeaseManager(
+        registry.provider(ttl_s=TTL),
+        config,
+        fake_clock,
+        heartbeat=False,
+        on_suspect_floor=lambda lease, ahead: seen.append((lease, ahead)),
+    )
+    lease = m.ensure()
+    assert _slot(lease) != bad
+    assert m.generation == 1 and m.peek() is lease
+    assert [(_slot(s), a) for s, a in seen] == [(bad, TEN_YEARS_MS)]
+    # The skipped slot is free again and keeps its floor.
+    assert registry.holder(bad) is None
+    assert registry.last_timestamp(bad) == stored
+    m.close()
+
+
+def test_suspect_floor_warns_without_a_callback(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    _poison(registry, config, TEN_YEARS_MS)
+    m = _manager(registry.provider(ttl_s=TTL), config, fake_clock)
+    with pytest.warns(RuntimeWarning, match="ahead of this host's clock"):
+        m.ensure()
+    m.close()
+
+
+def test_suspect_floor_callback_errors_become_warnings(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    _poison(registry, config, TEN_YEARS_MS)
+
+    def boom(lease: Lease, ahead: int) -> None:
+        raise ValueError("boom")
+
+    m = LeaseManager(
+        registry.provider(ttl_s=TTL),
+        config,
+        fake_clock,
+        heartbeat=False,
+        on_suspect_floor=boom,
+    )
+    with pytest.warns(RuntimeWarning, match="on_suspect_floor raised"):
+        m.ensure()
+    m.close()
+
+
+def test_floor_within_the_bound_is_kept(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    near = _poison(registry, config, lease_mod.DEFAULT_MAX_FLOOR_AHEAD_MS)
+    m = _manager(registry.provider(ttl_s=TTL), config, fake_clock)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        lease = m.ensure()
+    assert _slot(lease) == near
+    m.close()
+
+
+def test_too_many_suspect_slots_raises_and_releases_them(
+    registry: MemoryRegistry, fake_clock: FakeClock
+) -> None:
+    config = SnowflakeConfig(node_bits=0, worker_bits=2)  # 4 slots
+    poisoner = registry.provider(ttl_s=TTL)
+    leases = [poisoner.acquire(config) for _ in range(2)]
+    for lease in leases:
+        poisoner.release(lease, fake_clock.now_ms() + TEN_YEARS_MS)
+    bad = [_slot(lease) for lease in leases]
+    m = LeaseManager(
+        registry.provider(ttl_s=TTL),
+        config,
+        fake_clock,
+        heartbeat=False,
+        max_floor_skips=1,
+        on_suspect_floor=lambda lease, ahead: None,
+    )
+    with pytest.raises(NoWorkerIdAvailableError, match="skipped 2"):
+        m.ensure()
+    assert m.peek() is None and m.generation == 0
+    for slot in bad:
+        assert registry.holder(slot) is None
+        assert registry.last_timestamp(slot) is not None
+    m.close()
+
+
+def test_suspect_slots_released_when_the_next_acquire_fails(
+    registry: MemoryRegistry, fake_clock: FakeClock
+) -> None:
+    config = SnowflakeConfig(node_bits=0, worker_bits=1)  # 2 slots
+    bad = _poison(registry, config, TEN_YEARS_MS)
+    first = registry.provider(ttl_s=TTL)
+    held_bad = first.acquire(config)  # the poisoned slot (lowest free)
+    registry.provider(ttl_s=TTL).acquire(config)  # holds the other slot
+    first.release(held_bad, 0)
+    m = LeaseManager(
+        registry.provider(ttl_s=TTL),
+        config,
+        fake_clock,
+        heartbeat=False,
+        on_suspect_floor=lambda lease, ahead: None,
+    )
+    with pytest.raises(NoWorkerIdAvailableError, match="are held"):
+        m.ensure()  # skips the poisoned slot, then nothing is left
+    assert registry.holder(bad) is None
+    m.close()
+
+
+def test_generator_skips_a_poisoned_slot_instead_of_failing(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    """The review's reproduction: a floor ten years ahead bricked the slot."""
+    from snowflakekit import SnowflakeGenerator
+    from snowflakekit.runtime import generator as gen_mod
+
+    bad = _poison(registry, config, TEN_YEARS_MS)
+    provider = CountingProvider(registry.provider(ttl_s=TTL), fake_clock)
+    m = LeaseManager(
+        provider,
+        config,
+        fake_clock,
+        heartbeat=False,
+        on_suspect_floor=lambda lease, ahead: None,
+    )
+    with mock.patch.object(gen_mod, "make_lease_holder", lambda *_: (m, False)):
+        gen = SnowflakeGenerator(config, worker_ids=provider, clock=fake_clock)  # type: ignore[arg-type]
+    try:
+        first, second = gen.next_id(), gen.next_id()
+        assert second > first
+        info = gen.parse(first)
+        assert info.timestamp_ms == fake_clock.now_ms()  # not floored ahead
+        assert (info.node_id << config.worker_bits) | info.worker_id != bad
+        assert provider.acquires == 2
+    finally:
+        gen.close()
+
+
+async def test_async_suspect_floor_is_skipped(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    bad = _poison(registry, config, TEN_YEARS_MS)
+    provider = AsyncMemoryProvider(registry.provider(ttl_s=TTL))
+    seen: list[int] = []
+    m = LeaseManager(
+        provider,  # type: ignore[arg-type]
+        config,
+        fake_clock,
+        heartbeat=False,
+        on_suspect_floor=lambda lease, ahead: seen.append(_slot(lease)),
+    )
+    lease = await m.aensure()
+    assert _slot(lease) != bad and seen == [bad]
+    assert registry.holder(bad) is None
+    with pytest.raises(NoWorkerIdAvailableError):
+        await LeaseManager(
+            provider,  # type: ignore[arg-type]
+            SnowflakeConfig(node_bits=0, worker_bits=0),
+            fake_clock,
+            heartbeat=False,
+            max_floor_skips=0,
+            on_suspect_floor=lambda lease, ahead: None,
+        ).aensure()
+    await m.aclose()
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"max_floor_ahead_ms": -1}, {"max_floor_skips": -1}]
+)
+def test_suspect_floor_settings_are_validated(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    kwargs: dict[str, int],
+) -> None:
+    with pytest.raises(ValueError):
+        LeaseManager(registry.provider(ttl_s=TTL), config, fake_clock, **kwargs)  # type: ignore[arg-type]
+
+
+# -- renewal backoff (no renew herd during an outage) ----------------------------
+
+
+def _fenced_failing(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> tuple[LeaseManager, CountingProvider]:
+    provider = CountingProvider(registry.provider(ttl_s=TTL), fake_clock)
+    m = _manager(provider, config, fake_clock)
+    m.ensure()
+    provider.renew_error = ProviderError("backend down")
+    fake_clock.advance(TTL * 4 / 5 * 1000)  # in the fence window
+    assert m.peek() is None
+    return m, provider
+
+
+def test_failed_renewal_backs_off_instead_of_a_request_per_caller(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    m, provider = _fenced_failing(registry, config, fake_clock)
+    errors: list[BaseException] = []
+
+    def call() -> None:
+        try:
+            m.ensure()
+        except LeaseExpiredError as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=call) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert len(errors) == 20
+    assert provider.renews == 1
+    assert m.stats() == (1, 1)
+    fake_clock.advance(BACKOFF_MS - 1)
+    with pytest.raises(LeaseExpiredError, match="moments ago"):
+        m.ensure()
+    assert provider.renews == 1
+    fake_clock.advance(1)  # the first caller after the backoff retries
+    provider.renew_error = None
+    assert m.ensure() is m.peek()  # renewed before the backend deadline
+    assert provider.renews == 2
+    m.close()
+
+
+def test_backoff_retry_that_fails_again_backs_off_again(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    m, provider = _fenced_failing(registry, config, fake_clock)
+    for _ in range(3):
+        with pytest.raises(LeaseExpiredError):
+            m.ensure()
+        with pytest.raises(LeaseExpiredError, match="moments ago"):
+            m.ensure()
+        fake_clock.advance(BACKOFF_MS)
+    assert provider.renews == 3
+    m.close()
+
+
+def test_heartbeat_success_clears_the_backoff(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    provider = CountingProvider(registry.provider(ttl_s=TTL), fake_clock)
+    m = _manager(provider, config, fake_clock)
+    m.ensure()
+    provider.renew_error = ProviderError("backend down")
+    fake_clock.advance(TTL * 4 / 5 * 1000 - 1000)  # just before the fence
+    with pytest.raises(LeaseExpiredError):
+        fake_clock.advance(1000)
+        m.ensure()
+    provider.renew_error = None
+    m.tick()  # renewal due: succeeds and installs a fresh lease
+    fake_clock.advance(TTL * 4 / 5 * 1000)  # fenced again, backoff long over
+    lease = m.ensure()
+    assert lease is m.peek()
+    m.close()
+
+
+def test_backoff_is_reset_in_a_forked_child(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    m, provider = _fenced_failing(registry, config, fake_clock)
+    with pytest.raises(LeaseExpiredError):
+        m.ensure()
+    m.after_fork_in_child()
+    provider.renew_error = None
+    assert m.ensure() is m.peek()  # acquires at once, no backoff
+    m.close()
+
+
+async def test_async_failed_renewal_backs_off(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    inner = registry.provider(ttl_s=TTL)
+    provider = AsyncMemoryProvider(inner)
+    m = _manager(provider, config, fake_clock)
+    await m.aensure()
+    inner.fail_renew = True
+    fake_clock.advance(TTL * 4 / 5 * 1000)
+    results = await asyncio.gather(
+        *(m.aensure() for _ in range(20)), return_exceptions=True
+    )
+    assert all(isinstance(r, LeaseExpiredError) for r in results)
+    assert provider.renews == 1
+    fake_clock.advance(BACKOFF_MS)
+    inner.fail_renew = False
+    lease = await m.aensure()
+    assert provider.renews == 2 and lease is m.peek()
+    await m.aclose()
+
+
+# -- review 2: close during acquire, interrupted releases, more backoff ---------
+
+
+def test_close_during_a_slow_skip_loop_leaks_no_lease(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    poisoner = registry.provider(ttl_s=TTL)
+    poisoned = [poisoner.acquire(config) for _ in range(3)]
+    for lease in poisoned:
+        poisoner.release(lease, fake_clock.now_ms() + TEN_YEARS_MS)
+    inner = registry.provider(ttl_s=TTL)
+
+    class Slow:
+        def acquire(self, c: SnowflakeConfig) -> Lease:
+            time.sleep(0.25)
+            return inner.acquire(c)
+
+        def renew(self, lease: Lease, ts: int) -> Lease:
+            return inner.renew(lease, ts)
+
+        def release(self, lease: Lease, ts: int) -> None:
+            inner.release(lease, ts)
+
+    m = LeaseManager(
+        Slow(),  # type: ignore[arg-type]
+        config,
+        fake_clock,
+        heartbeat=False,
+        on_suspect_floor=lambda lease, ahead: None,
+    )
+    monkeypatch.setattr(lease_mod, "_CLOSE_TIMEOUT_MIN_S", 0.3)
+    out: list[BaseException | Lease] = []
+
+    def run() -> None:
+        try:
+            out.append(m.ensure())
+        except BaseException as exc:
+            out.append(exc)
+
+    t = threading.Thread(target=run)
+    t.start()
+    time.sleep(0.05)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        m.close()
+    t.join(5)
+    assert len(out) == 1 and isinstance(out[0], RuntimeError)
+    assert m.peek() is None
+    assert not any(registry.holder(slot) for slot in range(8))
+
+
+def test_close_while_acquiring_releases_the_new_lease(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = CountingProvider(registry.provider(ttl_s=TTL), fake_clock)
+    provider.acquire_gate = threading.Event()
+    m = _manager(provider, config, fake_clock)
+    monkeypatch.setattr(lease_mod, "_CLOSE_TIMEOUT_MIN_S", 0.05)
+    out: list[BaseException | Lease] = []
+
+    def run() -> None:
+        try:
+            out.append(m.ensure())
+        except BaseException as exc:
+            out.append(exc)
+
+    t = threading.Thread(target=run)
+    t.start()
+    time.sleep(0.05)
+    with pytest.warns(RuntimeWarning, match="releasing the lease anyway"):
+        m.close()  # gives up waiting for the acquire
+    provider.acquire_gate.set()
+    t.join(5)
+    assert len(out) == 1 and isinstance(out[0], RuntimeError)
+    assert registry.holder(0) is None and m.peek() is None
+
+
+def test_interrupted_release_still_releases_the_other_suspect_leases(
+    registry: MemoryRegistry, fake_clock: FakeClock
+) -> None:
+    config = SnowflakeConfig(node_bits=0, worker_bits=2)  # 4 slots
+    poisoner = registry.provider(ttl_s=TTL)
+    leases = [poisoner.acquire(config) for _ in range(4)]
+    for lease in leases:
+        poisoner.release(lease, fake_clock.now_ms() + TEN_YEARS_MS)
+    inner = registry.provider(ttl_s=TTL)
+    calls: list[int] = []
+
+    class Interrupting:
+        def acquire(self, c: SnowflakeConfig) -> Lease:
+            return inner.acquire(c)
+
+        def renew(self, lease: Lease, ts: int) -> Lease:
+            return inner.renew(lease, ts)
+
+        def release(self, lease: Lease, ts: int) -> None:
+            calls.append(_slot(lease))
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            inner.release(lease, ts)
+
+    m = LeaseManager(
+        Interrupting(),  # type: ignore[arg-type]
+        config,
+        fake_clock,
+        heartbeat=False,
+        on_suspect_floor=lambda lease, ahead: None,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        m.ensure()
+    assert len(calls) == 4  # every held suspect lease got its release
+    assert [registry.holder(s) is None for s in range(4)].count(False) == 1
+
+
+async def test_async_double_cancel_still_releases_suspect_leases(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    poisoner = registry.provider(ttl_s=TTL)
+    leases = [poisoner.acquire(config) for _ in range(2)]
+    for lease in leases:
+        poisoner.release(lease, fake_clock.now_ms() + TEN_YEARS_MS)
+    bad = {_slot(lease) for lease in leases}
+    inner = registry.provider(ttl_s=TTL)
+    releasing = asyncio.Event()
+    blocked = asyncio.Event()
+
+    class Slow:
+        async def acquire(self, c: SnowflakeConfig) -> Lease:
+            lease = inner.acquire(c)
+            if _slot(lease) not in bad:
+                inner.release(lease, 0)  # nothing claimed when cancelled here
+                blocked.set()
+                await asyncio.sleep(10)
+            return lease
+
+        async def renew(self, lease: Lease, ts: int) -> Lease:
+            return inner.renew(lease, ts)
+
+        async def release(self, lease: Lease, ts: int) -> None:
+            releasing.set()
+            await asyncio.sleep(0.02)
+            inner.release(lease, ts)
+
+    m = LeaseManager(
+        Slow(),  # type: ignore[arg-type]
+        config,
+        fake_clock,
+        heartbeat=False,
+        on_suspect_floor=lambda lease, ahead: None,
+    )
+    task = asyncio.create_task(m.aensure())
+    await blocked.wait()
+    task.cancel()  # cancels the third acquire
+    await releasing.wait()
+    task.cancel()  # cancels the first release of the clean-up
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.1)  # shielded releases finish in the background
+    assert all(registry.holder(slot) is None for slot in bad)
+    assert not lease_mod._background
+
+
+async def test_async_close_after_acquire_releases_the_new_lease(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    inner = registry.provider(ttl_s=TTL)
+    gate = asyncio.Event()
+
+    class Gated:
+        async def acquire(self, c: SnowflakeConfig) -> Lease:
+            await gate.wait()
+            return inner.acquire(c)
+
+        async def renew(self, lease: Lease, ts: int) -> Lease:
+            return inner.renew(lease, ts)
+
+        async def release(self, lease: Lease, ts: int) -> None:
+            inner.release(lease, ts)
+
+    m = _manager(Gated(), config, fake_clock)
+    task = asyncio.create_task(m.aensure())
+    await asyncio.sleep(0)
+    m._closed = True  # what close() from another thread does first
+    gate.set()
+    with pytest.raises(RuntimeError, match="closed"):
+        await task
+    assert registry.holder(0) is None and m.peek() is None
+
+
+def test_failed_acquire_backs_off(
+    registry: MemoryRegistry, fake_clock: FakeClock
+) -> None:
+    config = SnowflakeConfig(node_bits=0, worker_bits=0)  # one slot
+    registry.provider(ttl_s=TTL).acquire(config)
+    provider = CountingProvider(registry.provider(ttl_s=TTL), fake_clock)
+    m = _manager(provider, config, fake_clock)
+    for _ in range(20):
+        with pytest.raises(NoWorkerIdAvailableError):
+            m.ensure()
+    assert provider.acquires == 1
+    with pytest.raises(NoWorkerIdAvailableError) as info:
+        m.ensure()
+    assert isinstance(info.value.__cause__, NoWorkerIdAvailableError)
+    fake_clock.advance(250)
+    with pytest.raises(NoWorkerIdAvailableError):
+        m.ensure()
+    assert provider.acquires == 2
+
+
+def test_failed_acquire_backoff_keeps_provider_error_type(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    class Down:
+        def acquire(self, c: SnowflakeConfig) -> Lease:
+            raise ProviderError("backend down")
+
+    m = _manager(Down(), config, fake_clock)
+    with pytest.raises(ProviderError, match="backend down"):
+        m.ensure()
+    with pytest.raises(ProviderError, match="moments ago"):
+        m.ensure()
+
+
+async def test_async_failed_acquire_backs_off(
+    registry: MemoryRegistry, fake_clock: FakeClock
+) -> None:
+    config = SnowflakeConfig(node_bits=0, worker_bits=0)
+    registry.provider(ttl_s=TTL).acquire(config)
+    calls: list[int] = []
+
+    class Full:
+        async def acquire(self, c: SnowflakeConfig) -> Lease:
+            calls.append(1)
+            raise NoWorkerIdAvailableError("full")
+
+    m = _manager(Full(), config, fake_clock)
+    for _ in range(5):
+        with pytest.raises(NoWorkerIdAvailableError):
+            await m.aensure()
+    assert len(calls) == 1
+
+
+def test_generator_passes_suspect_floor_options(
+    registry: MemoryRegistry, config: SnowflakeConfig, fake_clock: FakeClock
+) -> None:
+    from snowflakekit import SnowflakeGenerator
+
+    bad = _poison(registry, config, 60_000)  # within a 120 s bound
+    seen: list[int] = []
+    gen = SnowflakeGenerator(
+        config,
+        worker_ids=registry.provider(ttl_s=TTL),
+        clock=fake_clock,
+        max_floor_ahead_ms=120_000,
+        max_floor_skips=0,
+        on_suspect_floor=lambda lease, ahead: seen.append(ahead),
+    )
+    try:
+        manager = gen._holder
+        assert isinstance(manager, LeaseManager)
+        assert manager._max_floor_skips == 0
+        assert manager._on_suspect_floor is not None
+        gen.start()
+        assert gen.worker_id == bad and seen == []  # 60 s ahead is accepted
+    finally:
+        gen.close()
+    with pytest.raises(ValueError):
+        SnowflakeGenerator(
+            config, worker_ids=registry.provider(ttl_s=TTL), max_floor_skips=-1
+        )
