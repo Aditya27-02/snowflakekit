@@ -1,0 +1,142 @@
+[
+  {
+    "preset": "twitter",
+    "epoch_ms": 1288834974657,
+    "id": 4194304000430180,
+    "timestamp_ms": 1289834974657,
+    "node_id": 3,
+    "worker_id": 9,
+    "sequence": 100,
+    "note": "hand-computed from the published Twitter layout (41/5/5/12, ts<<22)"
+  },
+  {
+    "preset": "twitter",
+    "epoch_ms": 1288834974657,
+    "id": 4194303,
+    "timestamp_ms": 1288834974657,
+    "node_id": 31,
+    "worker_id": 31,
+    "sequence": 4095,
+    "note": "hand-computed: time 0, all other fields at their maximum"
+  },
+  {
+    "preset": "twitter",
+    "epoch_ms": 1288834974657,
+    "id": 1888944671579078978,
+    "timestamp_ms": 1739194479256,
+    "node_id": 11,
+    "worker_id": 8,
+    "sequence": 322,
+    "note": "real tweet ID (Wikipedia 'Snowflake ID' example): 2025-02-10 13:34:39.256 UTC, datacenter 11, worker 8, sequence 322"
+  },
+  {
+    "preset": "sonyflake",
+    "epoch_ms": 1735689600000,
+    "id": 2071261228875503,
+    "timestamp_ms": 1736924167890,
+    "node_id": 48879,
+    "worker_id": 0,
+    "sequence": 200,
+    "note": "hand-computed from the Sonyflake layout (39 time in 10 ms / 8 seq / 16 machine)"
+  },
+  {
+    "preset": "sonyflake",
+    "epoch_ms": 1409529600000,
+    "id": 487328464240836615,
+    "timestamp_ms": 1700000000000,
+    "node_id": 7,
+    "worker_id": 0,
+    "sequence": 3,
+    "note": "hand-computed with the Sonyflake v1 default StartTime 2014-09-01 (SONYFLAKE_V1_EPOCH_MS): (t - epoch) // 10 << 24 | seq << 16 | machine"
+  },
+  {
+    "preset": "discord",
+    "epoch_ms": 1420070400000,
+    "id": 175928847299117063,
+    "timestamp_ms": 1462015105796,
+    "node_id": 1,
+    "worker_id": 0,
+    "sequence": 7,
+    "note": "Discord developer docs, Snowflake ID Broken Down in Binary example"
+  },
+  {
+    "preset": "discord",
+    "epoch_ms": 1420070400000,
+    "id": 18446744073709551615,
+    "timestamp_ms": 5818116911103,
+    "node_id": 31,
+    "worker_id": 31,
+    "sequence": 4095,
+    "note": "hand-computed: unsigned 64-bit maximum, all fields at maximum"
+  },
+  {
+    "preset": "instagram",
+    "epoch_ms": 1293840000000,
+    "id": 11637205501278088,
+    "timestamp_ms": 1295227263000,
+    "node_id": 1341,
+    "worker_id": 0,
+    "sequence": 904,
+    "note": "Instagram Engineering blog 'Sharding & IDs at Instagram': 1387263000 ms since epoch, shard 1341; sequence 5000 % 1024 = 904"
+  },
+  {
+    "preset": "instagram",
+    "epoch_ms": 1314220021721,
+    "id": 2715604631366879010,
+    "timestamp_ms": 1637945320527,
+    "node_id": 465,
+    "worker_id": 0,
+    "sequence": 802,
+    "note": "real public Instagram media ID: 2021-11-26 16:48:40.527 UTC, shard 465, sequence 802 (INSTAGRAM_EPOCH_MS)"
+  },
+  {
+    "preset": "mastodon",
+    "epoch_ms": 0,
+    "id": 111411200000065535,
+    "timestamp_ms": 1700000000000,
+    "node_id": 0,
+    "worker_id": 0,
+    "sequence": 65535,
+    "note": "hand-computed from the Mastodon layout (ms since Unix epoch << 16 | seq)"
+  },
+  {
+    "preset": "js_safe",
+    "epoch_ms": 1723323246031,
+    "id": 4096000002893,
+    "timestamp_ms": 1724323246031,
+    "node_id": 0,
+    "worker_id": 11,
+    "sequence": 77,
+    "note": "hand-computed (41 time / 4 worker / 8 seq, 53 bits)"
+  },
+  {
+    "preset": "bits32",
+    "epoch_ms": 1700000000000,
+    "id": 1024000506,
+    "timestamp_ms": 1701000000000,
+    "node_id": 0,
+    "worker_id": 1,
+    "sequence": 250,
+    "note": "hand-computed (21 time in s / 2 worker / 8 seq, 31 bits)"
+  },
+  {
+    "preset": "bits48",
+    "epoch_ms": 1723323246031,
+    "id": 13107200104400,
+    "timestamp_ms": 1823323246031,
+    "node_id": 6,
+    "worker_id": 2,
+    "sequence": 2000,
+    "note": "hand-computed (31 time in s / 3 node / 3 worker / 11 seq, 48 bits)"
+  },
+  {
+    "preset": "bits96",
+    "epoch_ms": 1723323246031,
+    "id": 56294995342303001968700000,
+    "timestamp_ms": 1923323246031,
+    "node_id": 40000,
+    "worker_id": 50000,
+    "sequence": 60000,
+    "note": "hand-computed (48/16/16/16, 96 bits)"
+  }
+]

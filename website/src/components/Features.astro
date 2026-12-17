@@ -1,0 +1,18 @@
+---
+const features = [
+  ['Layouts and presets', 'Choose the width of time, node, worker and sequence fields, the unit and the epoch. The library checks the layout fits and tells you the date it runs out. Presets cover common ones.'],
+  ['Encodings', 'Turn IDs into short strings with base62, base58, base36, base32 or hex, and back again.'],
+  ['Worker-ID providers', 'Redis, Postgres, MySQL, ZooKeeper and etcd leases, plus static providers for Kubernetes StatefulSets, env vars and single hosts.'],
+  ['Self-fencing', 'If a lease cannot be renewed, the generator stops issuing IDs and raises instead of risking a collision. The last timestamp travels with the slot on handover.'],
+  ['Clock and fork safety', 'Clock-skew policies (wait, raise, logical). A forked child re-acquires a worker ID, or refuses to run with a static one.'],
+  ['Integrations', 'pydantic, SQLAlchemy, Django, Tortoise and FastAPI, with a SnowflakeID type you can use as a dependency-injection key.'],
+  ['Command line', 'Inspect and decode IDs, preview layouts and check providers from the snowflakekit CLI.'],
+  ['Sync and async', 'next_id() and anext_id() share one lock and one state, so you can mix them on the same generator.'],
+];
+---
+<section class="sk-section">
+  <h2>What it does</h2>
+  <div class="sk-grid">
+    {features.map(([t, d]) => <div class="sk-card"><h3>{t}</h3><p>{d}</p></div>)}
+  </div>
+</section>

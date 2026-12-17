@@ -1,0 +1,30 @@
+---
+const extras = ['redis', 'postgres', 'asyncpg', 'mysql', 'zookeeper', 'etcd', 'sqlalchemy', 'django', 'tortoise', 'pydantic', 'settings', 'all'];
+---
+<section class="sk-section sk-two">
+  <div class="sk-install">
+    <h2 style="font-size:var(--sl-text-2xl);margin:0">Install</h2>
+    <pre class="sk-code">pip install snowflakekit
+pip install "snowflakekit[redis]"
+pip install "snowflakekit[all]"</pre>
+    <p style="margin:0;color:var(--sl-color-gray-2);font-size:var(--sl-text-sm)">
+      The core uses only the standard library. Python 3.11 or newer. Extras:
+    </p>
+    <div class="sk-chips">{extras.map((e) => <code>[{e}]</code>)}</div>
+  </div>
+  <div>
+    <h2 style="font-size:var(--sl-text-2xl);margin:0 0 .6rem">Example</h2>
+<pre class="sk-code"><span class="c"># sync</span>
+from snowflakekit import SnowflakeGenerator, presets
+
+gen = SnowflakeGenerator()
+new_id = gen.next_id()
+print(new_id, gen.parse(new_id).datetime)
+
+<span class="c"># async, same generator and lock</span>
+ids = await gen.anext_ids(3)
+
+<span class="c"># Discord layout, fixed worker ID</span>
+gen = SnowflakeGenerator(presets.discord(worker_id=3))</pre>
+  </div>
+</section>

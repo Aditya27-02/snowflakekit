@@ -494,3 +494,15 @@ fabric.properties
 
 # Local planning notes
 *.local.md
+
+# Sprint worktrees
+.worktrees/
+
+# Docs site
+website/node_modules/
+website/dist/
+website/.astro/
+!website/src/lib/
+
+# local agent worktrees
+.claude/worktrees/

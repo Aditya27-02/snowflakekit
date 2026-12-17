@@ -2,165 +2,311 @@
 
 [![PyPI](https://img.shields.io/pypi/v/snowflakekit.svg)](https://pypi.org/project/snowflakekit/)
 [![Python](https://img.shields.io/pypi/pyversions/snowflakekit.svg)](https://pypi.org/project/snowflakekit/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CodSpeed Badge](https://img.shields.io/endpoint?url=https://app.codspeed.io/badge.json)](https://app.codspeed.io/Iamsdt/snowflakekit?utm_source=badge)
 
-A Python library for generating unique, distributed IDs using a modified Snowflake algorithm. This library allows for easy generation of Snowflake IDs, encoding/decoding to Base62, and extracting information from the generated IDs.
+Snowflake IDs for Python: sortable 64-bit integers that many processes can generate without talking to each other, with worker IDs that are registered and fenced, not guessed.
 
-## Features
-
-- **Asynchronous ID generation:** Supports high-throughput applications.
-- **Customizable bit allocation:** Configurable time, node, worker, and sequence bits.
-- **Base62 encoding/decoding:** Easily encode Snowflake IDs into a compact, URL-friendly format.
-- **Extractable components:** Retrieve timestamp, node ID, worker ID, and sequence number from a generated Snowflake ID.
-
-## Installation
-
-Install from PyPI:
+## Quick start
 
 ```bash
 pip install snowflakekit
 ```
 
-## Usage
+```python
+from snowflakekit import SnowflakeGenerator
 
-### Basic Usage
+gen = SnowflakeGenerator(worker_ids=0)
+new_id = gen.next_id()
+print(new_id, gen.parse(new_id).datetime)
+```
 
-Here's a quick example of how to use the Snowflake ID generator:
+In async code, use `await gen.anext_id()`. The two share one lock and one state, so you can mix them on the same generator:
 
 ```python
 import asyncio
-from snowflakekit import SnowflakeGenerator, SnowflakeConfig
 
-async def main():
-    generator = SnowflakeGenerator()
-    snowflake_id = await generator.generate()
-    print(f"Generated Snowflake ID: {snowflake_id}")
+from snowflakekit import SnowflakeGenerator
 
-    # Base62 encoding
-    encoded_id = SnowflakeGenerator.encode_base62(snowflake_id)
-    print(f"Base62 Encoded ID: {encoded_id}")
 
-    # Decoding back to Snowflake ID
-    decoded_id = SnowflakeGenerator.decode_base62(encoded_id)
-    print(f"Decoded Snowflake ID: {decoded_id}")
+async def main() -> None:
+    gen = SnowflakeGenerator(worker_ids=0)
+    ids = await gen.anext_ids(3)
+    assert ids == sorted(ids)
+    print(ids)
 
-    # Extracting components from Snowflake ID
-    components = generator.extract_snowflake_info(snowflake_id)
-    print(f"Extracted Components: {components}")
 
 asyncio.run(main())
 ```
 
-### Configuration
+The default layout is the Twitter layout (41 bits of time, 5 node, 5 worker, 12 sequence, 1 ms units). IDs fit a signed 64-bit `BIGINT` until 2094-04-17. Requires Python 3.11 or newer.
 
-You can customize the ID generation by passing a `SnowflakeConfig` object to the `SnowflakeGenerator`. All configuration parameters are adjustable, allowing you to tailor the generator to your specific needs.
+## What is different
 
-#### Custom Configuration Example (64-bit ID)
+**Worker IDs are registered, and the library stops issuing IDs if it loses the registration.** The usual failure with Snowflake IDs is two processes that share a worker ID. Pointing each process at a registry (Redis, Postgres, MySQL, ZooKeeper, etcd, or a lock file) gives each one a lease on a slot. A background heartbeat renews it. If renewal fails and the lease runs out, the generator fences itself and raises `LeaseExpiredError` instead of handing out IDs that might collide. On handover, the last timestamp used is stored with the slot, so the next holder never issues an ID earlier than the previous one. The guarantees and the assumptions behind them are in [docs/clock-fork-fencing.md](docs/clock-fork-fencing.md).
+
+**Any bit layout.** Pick the widths of the time, node, worker and sequence fields, the time unit and the epoch. The library checks that the layout fits (63 bits for a signed `BIGINT`, 53 for a JavaScript number) and tells you the date it runs out. Presets cover the common ones. See [docs/layouts.md](docs/layouts.md).
+
+**Fork safety.** A generator with a registered worker ID re-acquires one in a forked child. A generator with a static ID refuses to run in a child (`ForkedGeneratorError`) instead of repeating the parent's IDs. Gunicorn, uWSGI and `multiprocessing` are covered in [docs/clock-fork-fencing.md](docs/clock-fork-fencing.md).
+
+Also included: clock-skew policies (`wait`, `raise`, `logical`), `parse()` and `compose()` for decoding IDs, string encodings (base62, base58, base36, base32, hex), and a `SnowflakeID` type you can use as a dependency-injection key.
+
+## When to use this, and when `uuid.uuid7()` is enough
+
+Use `uuid.uuid7()` (Python 3.14 and newer; UUIDv7 libraries before that) when a 128-bit, time-sortable ID is fine. It needs no worker IDs and no coordination.
+
+Use a Snowflake ID when you need an 8-byte integer: a `BIGINT` primary key, a smaller index, an ID that JavaScript or a mobile client can hold, or fields (worker, timestamp) that you can read back out of the ID. The price is that every generator needs a distinct worker ID, and that is what the registry providers below handle. A longer comparison is in [docs/choosing-an-id.md](docs/choosing-an-id.md).
+
+## Presets
 
 ```python
-from snowflakekit import SnowflakeGenerator, SnowflakeConfig
+from snowflakekit import SnowflakeGenerator, presets
+
+gen = SnowflakeGenerator(presets.discord(worker_id=3))
+info = gen.parse(gen.next_id())
+print(info.timestamp_ms, info.worker_id, info.sequence)
+```
+
+| Preset | Bits | Layout | IDs per unit | Runs out |
+|---|---|---|---|---|
+| `SnowflakeConfig()` (default) | 63 | 41 time, 5 node, 5 worker, 12 seq, 1 ms | 4096 | 2094-04-17 |
+| `twitter()` | 63 | same, Twitter's 2010 epoch | 4096 | 2080-07-10 |
+| `sonyflake()` | 63 | 39 time (10 ms), 8 seq, 16 node | 256 | 2199-03-19 |
+| `discord()` | 64, unsigned | 42 time, 5 node, 5 worker, 12 seq | 4096 | 2154-05-15 |
+| `instagram()` | 64, unsigned | 41 time, 13 node, 10 seq, Instagram's 2011 epoch | 1024 | 2081-04-30 |
+| `mastodon()` | 64, unsigned | 48 time, 16 seq | 65536 | about 8,900 years |
+| `js_safe()` | 53 | 41 time, 4 worker, 8 seq | 256 | 2094-04-17 |
+| `bits48()` | 48 | 31 time (1 s), 3 node, 3 worker, 11 seq | 2048 | 2092-08-29 |
+| `bits96()` | 96, unsigned | 48 time, 16 node, 16 worker, 16 seq | 65536 | about 8,900 years |
+| `bits32(epoch_ms=...)` | 31 (fits a signed 32-bit `INT`) | 21 time (1 s), 2 worker, 8 seq | 256 | about 24 days after your epoch; 4 generators; demos only |
+
+Layouts wider than 63 bits do not fit a signed `BIGINT`. They need `signed=False` and a `NUMERIC(20)` or `BIGINT UNSIGNED` column. A custom layout:
+
+```python
+from snowflakekit import SnowflakeConfig, SnowflakeGenerator
 
 config = SnowflakeConfig(
-    epoch=1609459200000,  # Custom epoch (January 1, 2021)
-    node_id=1,
-    worker_id=2,
-    time_bits=39,   # 39 bits for time
-    node_bits=5,    # 5 bits for node ID (up to 32 nodes)
-    worker_bits=8   # 8 bits for worker ID (up to 256 workers)
+    epoch_ms=1_700_000_000_000,
+    time_bits=41,
+    node_bits=0,
+    worker_bits=10,
+    sequence_bits=12,
 )
-generator = SnowflakeGenerator(config=config)
+gen = SnowflakeGenerator(config, worker_ids=7)
+print(config.describe())
+print(gen.parse(gen.next_id()))
 ```
 
-### Custom Configuration Examples for Different Bit Allocations
+Decoding an ID needs the layout it was made with. The ID does not record it.
 
-#### Example 1: 64-bit ID
+## Worker IDs
 
-- **Time Bits (39 bits):** Encodes the timestamp relative to the epoch, allowing up to ~17 years of milliseconds.
-- **Node Bits (5 bits):** Allows for up to 32 unique nodes.
-- **Worker Bits (8 bits):** Allows for up to 256 unique workers per node.
-- **Sequence Bits (12 bits):** Automatically calculated to allow up to 4096 IDs to be generated per worker, per millisecond.
+Pass `worker_ids=` to `SnowflakeGenerator`. It takes an int, a `(node, worker)` tuple, a callable, or a provider.
 
-```python
-from snowflakekit import SnowflakeGenerator, SnowflakeConfig
+| Provider | Extra | Use it when |
+|---|---|---|
+| `worker_ids=7` or `EnvProvider()` | none | One process, or IDs assigned by your deploy tooling (`SNOWFLAKEKIT_WORKER_ID`). |
+| `SlotProvider(dir)` | none | Several processes on one host (gunicorn, `multiprocessing`). Uses `flock` on Linux and macOS. |
+| `K8sOrdinalProvider()` | none | A Kubernetes StatefulSet. Reads the pod ordinal. |
+| `HostnameHashProvider()`, `PrivateIPProvider()` | none | Small fleets where a collision is acceptable. The birthday-collision numbers are in [docs/worker-ids.md](docs/worker-ids.md). |
+| `RedisProvider(client)`, `RedisProvider.from_url(url)`, `AsyncRedisProvider(url)` | `redis` | You already run Redis. |
+| `PostgresProvider(conninfo)` | `postgres` | Postgres with `psycopg`. |
+| `AsyncPostgresProvider(dsn)` | `asyncpg` | Postgres with `asyncpg`. |
+| `MySQLProvider(host=..., ...)` | `mysql` | MySQL or MariaDB. |
+| `ZooKeeperProvider(client)` | `zookeeper` | ZooKeeper (`kazoo`). |
+| `EtcdProvider(client)` | `etcd` | etcd (`etcd3gw`). |
+| `CompositeProvider(node=..., worker=...)` | none | Take the node from one source and the worker from another, such as a pod ordinal plus a local slot. |
 
-config = SnowflakeConfig(
-    epoch=1609459200000,
-    node_id=1,
-    worker_id=2,
-    time_bits=39,
-    node_bits=5,
-    worker_bits=8
-)
-generator = SnowflakeGenerator(config=config)
+Lease providers need the generator to be closed (or used as a context manager) so the slot is released and the last timestamp is saved:
+
+```python posix
+import tempfile
+
+from snowflakekit import SnowflakeGenerator
+from snowflakekit.providers import SlotProvider
+
+with tempfile.TemporaryDirectory() as slots:
+    with SnowflakeGenerator(worker_ids=SlotProvider(slots)) as gen:
+        print(gen.worker_id, gen.next_id())
 ```
 
-#### Example 2: 32-bit ID
+A registry provider looks the same:
 
-- **Time Bits (21 bits):** Encodes the timestamp relative to the epoch, allowing up to 2^21 ms (~35 minutes) after the epoch. `generate()` raises `OverflowError` once the time bits are exhausted, so pick an epoch/time bits accordingly.
-- **Node Bits (1 bit):** Allows for 2 unique nodes.
-- **Worker Bits (6 bits):** Allows for up to 64 unique workers per node.
-- **Sequence Bits (4 bits):** Automatically calculated to allow up to 16 IDs to be generated per worker, per millisecond.
+```python no-run
+import redis
 
-```python
-from snowflakekit import SnowflakeGenerator, SnowflakeConfig
-    
-config = SnowflakeConfig(
-    epoch=1609459200000,
-    node_id=1,
-    worker_id=2,
-    time_bits=21,
-    node_bits=1,
-    worker_bits=6,
-    total_bits=32  # Adjust total bits to 32 for a 32-bit ID
-)
-generator = SnowflakeGenerator(config=config)
+from snowflakekit import SnowflakeGenerator
+from snowflakekit.providers import RedisProvider
+
+provider = RedisProvider(redis.Redis(), namespace="orders", ttl_s=30)
+with SnowflakeGenerator(worker_ids=provider) as gen:
+    print(gen.next_id())
 ```
 
-### Default Bit Allocation
+Async providers (`AsyncRedisProvider`, `AsyncPostgresProvider`) take a URL or DSN and do their lease I/O on a thread the library owns, with its own event loop. A blocked event loop in your app does not stop lease renewal, while a frozen process still stops issuing IDs before its lease could pass to someone else. Call `await gen.astart()` at startup (for example in the app's lifespan) and `await gen.aclose()` at shutdown; both `next_id()` and `anext_id()` work.
 
-By default, the Snowflake ID is a 64-bit integer with the following bit allocation:
+To write your own provider for something else (Consul, a database you already have), see [docs/worker-ids.md](docs/worker-ids.md).
 
-- **Total Bits (64 bits):** The total number of bits used to generate the ID.
-- **Time Bits (40 bits):** Encodes the timestamp relative to the specified epoch.
-- **Node Bits (7 bits):** Identifies the node generating the ID.
-- **Worker Bits (5 bits):** Identifies the worker within the node.
-- **Sequence Bits (12 bits):** A sequence counter that ensures uniqueness within the same millisecond.
-
-### Extracting Snowflake ID Components
-
-You can extract individual components (timestamp, node ID, worker ID, and sequence) from a Snowflake ID:
-
-```python
-from snowflakekit import SnowflakeGenerator, SnowflakeConfig
-generator = SnowflakeGenerator()
-snowflake_id = await generator.generate()
-components = generator.extract_snowflake_info(snowflake_id)
-print(components)
-```
-
-This will return a dictionary with the following keys:
-- `timestamp`: The time at which the ID was generated, formatted as a human-readable string.
-- `node_id`: The ID of the node that generated the ID.
-- `worker_id`: The ID of the worker that generated the ID.
-- `sequence`: The sequence number within the same millisecond.
-
-## Development
+## Install extras
 
 ```bash
-make install   # set up .venv with dev dependencies (uses uv)
-make test      # run the tests
-make help      # list all targets
+pip install 'snowflakekit[redis]'
 ```
 
-## Contributing
+| Extra | Adds |
+|---|---|
+| `settings` | `SnowflakeSettings` for pydantic-settings, reading `SNOWFLAKEKIT_*` variables |
+| `pydantic` | `SnowflakeIDStr`, an ID type that serialises to a JSON string |
+| `sqlalchemy` | `snowflake_column()` and `snowflake_mapped_column()` |
+| `django` | `SnowflakeField` |
+| `tortoise` | `SnowflakeField` for Tortoise ORM |
+| `redis`, `postgres`, `asyncpg`, `mysql`, `zookeeper`, `etcd` | The matching worker-ID provider |
+| `all` | Every extra |
 
-Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and the
-[Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request. Report
-security issues as described in [SECURITY.md](SECURITY.md).
+Without the extra, importing its module raises `MissingExtraError` with the install command. The core has no dependencies.
+
+## Configuration from the environment
+
+`SnowflakeConfig.from_env()` reads variables with the `SNOWFLAKEKIT_` prefix, for example `SNOWFLAKEKIT_WORKER_ID=3`:
+
+```python
+from snowflakekit import SnowflakeConfig
+
+config = SnowflakeConfig.from_env(environ={"SNOWFLAKEKIT_WORKER_ID": "3"})
+print(config.worker_id)
+```
+
+## Encodings
+
+```python
+from snowflakekit import SnowflakeGenerator, encoding
+
+gen = SnowflakeGenerator(worker_ids=0)
+new_id = gen.next_id()
+text = encoding.BASE62.encode(new_id)
+assert encoding.BASE62.decode(text) == new_id
+print(text)
+```
+
+Fixed-width output sorts the same way as the integers. See [docs/encodings.md](docs/encodings.md).
+
+## Framework integrations
+
+`SnowflakeIDStr` (extra `pydantic`) is an `int` in Python and a string in JSON, so JavaScript clients do not lose precision above 2^53:
+
+```python
+from pydantic import BaseModel
+
+from snowflakekit import SnowflakeGenerator
+from snowflakekit.integrations.pydantic import SnowflakeIDStr
+
+
+class Order(BaseModel):
+    id: SnowflakeIDStr
+
+
+with SnowflakeGenerator(worker_ids=1) as gen:
+    order = Order(id=gen.next_id())
+print(order.model_dump_json())  # {"id":"310931223683792896"}
+assert Order.model_validate_json('{"id": "42"}').id == 42
+```
+
+SQLAlchemy (extra `sqlalchemy`) gets a `BIGINT` primary key whose default draws an ID from a generator; `snowflake_column(gen)` does the same for classic `Column` mappings. Pass a generator, as here, or nothing to use the registry default (see below):
+
+```python
+from sqlalchemy import create_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session
+
+from snowflakekit import SnowflakeGenerator
+from snowflakekit.integrations.sqlalchemy import snowflake_mapped_column
+
+gen = SnowflakeGenerator(worker_ids=1)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Order(Base):
+    __tablename__ = "orders"
+
+    id: Mapped[int] = snowflake_mapped_column(gen)
+
+
+engine = create_engine("sqlite://")
+Base.metadata.create_all(engine)
+with Session(engine) as session:
+    session.add(Order())
+    session.commit()
+```
+
+Django and Tortoise ORM (extras `django`, `tortoise`) each have a `SnowflakeField` that fills itself on insert when no value is set:
+
+```python no-run
+from django.db import models
+
+from snowflakekit.integrations.django import SnowflakeField
+
+
+class Order(models.Model):
+    id = SnowflakeField(primary_key=True)
+```
+
+```python no-run
+from tortoise import Model
+
+from snowflakekit.integrations.tortoise import SnowflakeField
+
+
+class Order(Model):
+    id = SnowflakeField(primary_key=True)
+```
+
+The fields (and SQLAlchemy's `snowflake_column`) do not hold a generator. They look one up in a process-global registry on every insert, so a model can be declared at import time and the real generator created at startup. Register it once, before the first insert (Django: `AppConfig.ready()`; FastAPI: the lifespan):
+
+```python
+from snowflakekit import SnowflakeGenerator, new_id, set_default_generator
+
+with SnowflakeGenerator(worker_ids=3) as gen:
+    set_default_generator(gen)
+    print(gen.parse(new_id()).worker_id)  # 3
+```
+
+`new_id()` also works as `default=` or `default_factory=` in any other ORM, and `override_generator(gen)` swaps the generator in tests. With nothing registered, a fallback built from `SnowflakeConfig.from_env()` is used, and it warns (`InsecureWorkerIdWarning`) when no worker ID is set, because every process would then issue worker 0. FastAPI lifespan wiring, async engines and `pydantic-settings` are covered in [docs/integrations.md](docs/integrations.md); a complete FastAPI app is in [examples/fastapi_app.py](examples/fastapi_app.py).
+
+## Command line
+
+The `snowflakekit` command (also `python -m snowflakekit`) generates, inspects and encodes IDs without writing code:
+
+```bash
+snowflakekit generate -n 3                        # three IDs from the default layout
+snowflakekit generate --preset discord --worker-id 3 --encoding base62
+snowflakekit inspect --preset discord 1325113419402694656   # time, node, worker, sequence
+snowflakekit layout --preset mastodon             # bit widths and the date the layout runs out
+snowflakekit encode 310931223683792896 --codec base62 --width auto
+snowflakekit decode 0My4EYZEdtI --codec base62
+```
+
+The layout options (`--preset`, `--epoch-ms`, `--time-bits`, ...) are shared by `generate`, `inspect` and `layout`; `inspect` needs them, because an ID does not record its layout. Add `--json` for machine-readable output. Run `snowflakekit <command> --help` for the full list.
+
+## Guides
+
+- [Documentation index](docs/README.md)
+- [Layouts and presets](docs/layouts.md)
+- [Encodings](docs/encodings.md)
+- [Choosing an ID: Snowflake, UUIDv7, ULID](docs/choosing-an-id.md)
+- [Worker IDs and providers](docs/worker-ids.md)
+- [Clocks, forks and fencing](docs/clock-fork-fencing.md)
+- [Framework integrations: FastAPI, SQLAlchemy, Django, Tortoise, pydantic-settings](docs/integrations.md)
+- [Dependency injection and `SnowflakeID`](docs/dependency-injection.md)
+- [Migrating from 0.1.x](docs/migration.md)
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Participation is covered by the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
-Released under the [MIT License](LICENSE). Copyright (c) 2024-present Shudipto Trafder and contributors.
+Licensed under the [Apache License, Version 2.0](LICENSE). See also [NOTICE](NOTICE). Versions before 1.0.0 (0.1.x) were released under the MIT License.
 
-## Acknowledgements
-This project is inspired by Twitter's [Snowflake ID generation algorithm](https://blog.twitter.com/engineering/en_us/a/2010/announcing-snowflake). Special thanks to the contributors and open-source community.
+Copyright 2024-present Shudipto Trafder and contributors.

@@ -1,0 +1,41 @@
+---
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const rows = [
+  ['Thread-safe generator', false, true],
+  ['Async API', false, true],
+  ['Fork-safe', false, true],
+  ['Worker-ID leasing and fencing', false, true],
+  ['Configurable layouts and encodings', false, true],
+  ['Never returns None', false, true],
+];
+---
+<section class="sk-section sk-migrate" aria-labelledby="sk-mig-title">
+  <div>
+    <p class="sk-eyebrow">Coming from snowflake-id?</p>
+    <h2 id="sk-mig-title">Keep your IDs. Change the library.</h2>
+    <p>
+      snowflakekit can use the exact snowflake-id bit layout (41 time, 10 instance, 12 sequence),
+      so IDs you already issued stay ordered, unique and decodable. The guide has a feature
+      comparison, an honest speed note and a step-by-step migration with checked code.
+    </p>
+    <div class="sk-cta">
+      <a class="sk-btn primary" href={`${base}/docs/snowflakekit-vs-snowflake-id/`}>Comparison and migration guide</a>
+    </div>
+  </div>
+  <table class="sk-cmp">
+    <caption class="sr-only">snowflake-id compared with snowflakekit</caption>
+    <thead><tr><th scope="col">Feature</th><th scope="col">snowflake-id</th><th scope="col">snowflakekit</th></tr></thead>
+    <tbody>
+      {rows.map(([name, a, b]) => (
+        <tr>
+          <th scope="row">{name}</th>
+          <td>{a ? 'Yes' : 'No'}</td>
+          <td class="yes">{b ? 'Yes' : 'No'}</td>
+        </tr>
+      ))}
+      <tr><th scope="row">Single ID, one thread</th><td>~305 ns (no lock)</td><td>~545 ns (thread-safe)</td></tr>
+      <tr><th scope="row">8 threads, per ID</th><td>~430 ns (your lock)</td><td>~525 ns</td></tr>
+      <tr><th scope="row">Batch, per ID</th><td>No batch API</td><td class="yes">13 ns (18-bit sequence)</td></tr>
+    </tbody>
+  </table>
+</section>

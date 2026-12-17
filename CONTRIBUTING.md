@@ -40,7 +40,7 @@ Run `make help` to see every target.
 
 ## Code style
 
-- Python 3.8+ compatible code, with type hints on public functions.
+- Python 3.11+ compatible code, with type hints on public functions.
 - Keep the library free of runtime dependencies.
 - Public classes and methods need docstrings.
 
@@ -51,8 +51,10 @@ to bump versions.
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the
-[MIT License](LICENSE).
+Contributions are licensed under the [Apache License, Version 2.0](LICENSE). Per
+section 5 of the license, any contribution you intentionally submit for inclusion
+in the project is under its terms, with no additional terms or conditions. No CLA
+or sign-off is required.
 
 ## Code of conduct
 

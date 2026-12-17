@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches: [main, feat/v1]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HYPOTHESIS_PROFILE: ci
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - run: make install
+      - run: make lint
+      - run: uv run pre-commit run --all-files --show-diff-on-failure
+
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - name: Export locked requirements
+        run: uv export --frozen --all-extras --no-emit-project --no-hashes -o requirements-audit.txt
+      - name: pip-audit
+        run: uvx pip-audit --no-deps --disable-pip -r requirements-audit.txt
+
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: macos-latest
+            python-version: "3.14"
+          - os: windows-latest
+            python-version: "3.14"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      - run: make install
+      # `posix`-marked tests are skipped on Windows by tests/conftest.py.
+      - name: Test with coverage (ubuntu, 3.13)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        run: uv run pytest --cov=snowflakekit --cov-branch --cov-report=term-missing --cov-fail-under=95
+      - name: Test
+        if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13') }}
+        run: uv run pytest
+
+  test-free-threaded:
+    name: test (core only, py3.14t)
+    runs-on: ubuntu-latest
+    env:
+      PYTHON_GIL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14t"
+          enable-cache: true
+      # Core is stdlib only; extras may lack free-threaded wheels.
+      - run: uv sync --no-dev
+      - run: uv pip install pytest pytest-asyncio pytest-cov hypothesis
+      - run: uv run --no-sync pytest
+
+  extras-integration:
+    runs-on: ubuntu-latest
+    env:
+      SNOWFLAKEKIT_TEST_REDIS_URL: redis://localhost:16379/0
+      SNOWFLAKEKIT_TEST_POSTGRES_URL: postgresql://snowflakekit:snowflakekit@localhost:15432/snowflakekit
+      SNOWFLAKEKIT_TEST_MYSQL_URL: mysql://snowflakekit:snowflakekit@localhost:13306/snowflakekit
+      SNOWFLAKEKIT_TEST_ZK_HOSTS: localhost:12181
+      SNOWFLAKEKIT_TEST_ETCD_URL: http://localhost:12379
+    services:
+      redis:
+        image: redis:7
+        ports: ["16379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s
+          --health-timeout 3s --health-retries 30
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: snowflakekit
+          POSTGRES_PASSWORD: snowflakekit
+          POSTGRES_DB: snowflakekit
+        ports: ["15432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U snowflakekit -d snowflakekit"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: snowflakekit
+          MYSQL_USER: snowflakekit
+          MYSQL_PASSWORD: snowflakekit
+          MYSQL_DATABASE: snowflakekit
+        ports: ["13306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -psnowflakekit"
+          --health-interval 2s --health-timeout 3s --health-retries 60
+      zookeeper:
+        image: zookeeper:3.9
+        env:
+          ZOO_4LW_COMMANDS_WHITELIST: ruok
+        ports: ["12181:2181"]
+        options: >-
+          --health-cmd "echo ruok | nc -w 2 localhost 2181 | grep imok"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+      etcd:
+        image: quay.io/coreos/etcd:v3.5.17
+        env:
+          ETCD_NAME: etcd0
+          ETCD_DATA_DIR: /etcd-data
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://localhost:2379
+        ports: ["12379:2379"]
+        # No health-cmd: the image is distroless (no /bin/sh), and service
+        # health checks run through a shell. The job waits on /health instead.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - run: make install
+      - name: Wait for etcd
+        run: |
+          for _ in $(seq 1 60); do
+            curl -fsS http://localhost:12379/health && exit 0
+            sleep 1
+          done
+          echo "etcd did not become healthy" >&2
+          exit 1
+      - run: uv run pytest -m integration
