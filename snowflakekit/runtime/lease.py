@@ -20,6 +20,7 @@ from ..providers.base import (
     as_provider,
     is_async_provider,
 )
+from .clock import SystemClock, _monotonic
 
 if TYPE_CHECKING:
     from ..core.config import SnowflakeConfig
@@ -40,6 +41,18 @@ class LeaseHolder(Protocol):
     def peek(self) -> Lease | None:
         """Return the lease if usable now; no I/O, no blocking."""
         ...
+
+    # Optional, but required for a holder whose leases expire:
+    #
+    #     def peek_at(self, now_ms: int) -> Lease | None
+    #
+    # Like peek(), fenced against the wall time ``now_ms`` that the caller
+    # already read and stamps its ID with (read any monotonic fence after
+    # it). Without it the generator falls back to peek(), which reads the
+    # clock on its own: a pause between that check and the ID's timestamp
+    # can then issue an ID stamped after the fence. Such holders also never
+    # take the generator's fast path. It is not a protocol member so that
+    # existing non-expiring holders still match.
 
     def ensure(self) -> Lease:
         """Return a usable lease, acquiring or renewing as needed."""
@@ -303,6 +316,9 @@ class LeaseManager:
         self._provider = provider
         self._config = config
         self._clock = clock
+        # SystemClock.monotonic() only forwards to _monotonic: peek_at()
+        # calls that directly (both looked up per call, never bound here).
+        self._system_clock = type(clock) is SystemClock
         self._heartbeat = heartbeat
         self._on_renew_failure = on_renew_failure
         self._is_async = is_async_provider(provider)
@@ -351,15 +367,28 @@ class LeaseManager:
             ``clock.monotonic() >= expires_at - max(ttl_s / 5, time unit)``,
             or the wall clock advanced as far since the last acquire/renew.
         """
+        return self.peek_at(self._clock.now_ms())
+
+    def peek_at(self, now_ms: int) -> Lease | None:
+        """Like :meth:`peek`, for an ID stamped with the wall time ``now_ms``.
+
+        The caller reads the wall clock once, passes the reading here and
+        stamps its ID with the same reading. The monotonic fence is read
+        after ``now_ms`` was taken, so a lease that passes was still outside
+        its fence at a moment no earlier than the ID's timestamp: a pause
+        (SIGSTOP, VM pause) between this check and the ID cannot move the
+        ID's timestamp past the fence.
+        """
         cur = self._cur
         if cur is None:
             return None
-        if cur.fence_at is not None:
-            clock = self._clock
-            if clock.monotonic() >= cur.fence_at:
+        fence_at = cur.fence_at
+        if fence_at is not None:
+            mono = _monotonic() if self._system_clock else self._clock.monotonic()
+            if mono >= fence_at:
                 return None
             budget = cur.wall_budget_ms
-            if budget is not None and clock.now_ms() - cur.obtained_wall_ms >= budget:
+            if budget is not None and now_ms - cur.obtained_wall_ms >= budget:
                 return None
         fenced = self._lease_fenced
         if fenced is not None and fenced(cur.lease):

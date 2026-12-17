@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections.abc import Callable
 from types import TracebackType
 from typing import TYPE_CHECKING, Self, cast
@@ -13,16 +14,14 @@ from ..core.info import SnowflakeID, parse_with
 from ..errors import ConfigError, ForkedGeneratorError
 from ..providers.base import is_async_provider
 from . import fork as _fork
-from .clock import make_clock
+from .clock import SystemClock, make_clock, sub_ms_reader
 from .lease import make_lease_holder
 from .sequencer import (
     SequencerState,
     StepConfig,
     Wait,
     apply_floor,
-    skew_ms,
     step,
-    step_batch,
 )
 from .stats import GeneratorStats
 
@@ -92,11 +91,24 @@ class SnowflakeGenerator:
         self._max_worker = layout.max_value("worker")
         self._epoch_ms = cfg.epoch_ms
         self._unit_ms = cfg.time_unit_ms
+        self._max_sequence = self._step_cfg.max_sequence
+        self._max_unit = self._step_cfg.max_unit
         self._async_provider = is_async_provider(worker_ids)
+        # For the system clock the hot path calls time.time_ns() itself, not
+        # the now_ms() wrapper. Both are looked up on every call (never bound
+        # here), so mock.patch("time.time_ns"), freezegun or a replaced
+        # clock.now_ms take effect on an existing generator.
+        self._system_clock = type(self._clock) is SystemClock
 
         holder, is_static = make_lease_holder(worker_ids, cfg, self._clock)
         self._holder: LeaseHolder = holder
         self._static = is_static
+        # A holder without peek_at() (a third-party LeaseHolder) is checked
+        # with peek(), which reads the clock itself: for an expiring lease
+        # that reopens the gap between the fence check and the ID's
+        # timestamp, so such holders never take the fast path and must
+        # implement peek_at() to be fenced exactly (see LeaseHolder).
+        self._has_peek_at = callable(getattr(holder, "peek_at", None))
 
         # Everything below is guarded by self._lock.
         self._lock = threading.Lock()
@@ -109,6 +121,11 @@ class SnowflakeGenerator:
         self._base = 0  # (node << node_shift) | (worker << worker_shift)
         self._closed = False
         self._forked = False
+        # True once an ID was issued through the checked path and the
+        # generator is neither closed nor forked since: next_id()/anext_id()
+        # may then try the inline fast path. Cleared by close() and the fork
+        # hook; set again by the next successful checked attempt.
+        self._fast = False
         self._ids_generated = 0
         self._sequence_waits = 0
         self._clock_backwards_events = 0
@@ -165,7 +182,7 @@ class SnowflakeGenerator:
             self._check_usable()
             if self._lease is not None:
                 return
-            if not self._sync_lease():
+            if not self._sync_lease(self._now_ms()):
                 raise RuntimeError(
                     "no worker-ID lease yet; call start() or issue an ID first"
                 )
@@ -219,43 +236,81 @@ class SnowflakeGenerator:
             self._holder.after_fork_in_child()
             self._forked = False
 
-    def _sync_lease(self) -> bool:
+    def _now_ms(self) -> int:
+        """Read the wall clock in Unix ms (looked up on every call)."""
+        if self._system_clock:
+            return time.time_ns() // 1_000_000
+        return self._clock.now_ms()
+
+    def _sync_lease(self, now_ms: int) -> bool:
         """Install the holder's current lease if it is not the installed one.
 
-        The lease object returned by ``peek()`` decides, not the holder's
+        The lease object returned by the holder decides, not the holder's
         ``generation``: a counter read next to the lease can pair an old
         number with a new lease (the holder bumps one, then swaps the other),
         and the generator would keep issuing with the previous lease's IDs.
         A renewal hands out a new object with the same IDs; reinstalling it
         costs a range check and a no-op floor.
 
+        Args:
+            now_ms: The wall time the next ID will be stamped with. The fence
+                is checked against this same reading (see
+                ``LeaseManager.peek_at``), never a later one.
+
         Returns:
             False if the holder has no usable lease (call ``ensure`` outside
             the lock and retry).
         """
-        lease = self._holder.peek()
+        holder = self._holder
+        lease = holder.peek_at(now_ms) if self._has_peek_at else holder.peek()  # type: ignore[attr-defined]
         if lease is None:
             return False
         if lease is not self._lease:
             self._install(lease)
         return True
 
+    def _until_next_unit(self, wait: Wait) -> Wait:
+        """Shorten a sequence wait to the start of the next time unit.
+
+        ``step`` only knows whole milliseconds, so its wait is from the start
+        of the current millisecond. With a sub-millisecond clock reading, the
+        wait ends at the unit boundary instead. A reading that is off only
+        makes the wait shorter or longer: the caller checks the clock again.
+        If the reading says the boundary has passed, the original wait is
+        kept, so a sub-ms reading that runs ahead of ``now_ms`` can never
+        turn the retry loop into a busy loop.
+        """
+        now_ns = sub_ms_reader(self._clock)
+        if now_ns is None:
+            return wait
+        boundary_ms = self._epoch_ms + (self._state.last_unit + 1) * self._unit_ms
+        left_ns = boundary_ms * 1_000_000 - now_ns()
+        if left_ns <= 0:
+            return wait
+        return Wait(min(left_ns / 1e9, wait.seconds), "sequence")
+
     def _attempt(self) -> int | Wait | object:
-        """One locked attempt at issuing an ID.
+        """One locked, fully checked attempt at issuing an ID.
+
+        The wall clock is read once: the lease fence is checked against that
+        reading and the ID is stamped with it.
 
         Returns:
             The ID, a :class:`Wait`, or ``_NEED_LEASE``.
         """
         with self._lock:
             self._check_usable()
-            if not self._sync_lease():
+            now = self._now_ms()
+            if not self._sync_lease(now):
                 return _NEED_LEASE
-            result = step(self._state, self._clock.now_ms(), self._step_cfg)
+            result = step(self._state, now, self._step_cfg)
             if isinstance(result, Wait):
                 if result.reason == "backwards":
                     self._clock_backwards_events += 1
                 else:
                     self._sequence_waits += 1
+                    if result.reason == "sequence":
+                        result = self._until_next_unit(result)
                 return result
             unit = result.unit
             self._ids_generated += 1
@@ -267,12 +322,19 @@ class SnowflakeGenerator:
                 | self._base
                 | (result.sequence << self._seq_shift)
             )
+            self._fast = True
         if result.backwards_ms and self._on_clock_skew is not None:
             self._on_clock_skew(result.backwards_ms)
         return new_id
 
     def _attempt_batch(self, out: list[int], want: int) -> Wait | object | None:
         """One locked attempt at issuing up to ``want`` IDs into ``out``.
+
+        Every run of IDs starts with one checked :func:`step` at a single
+        clock reading (also used for the lease fence); the rest of the run is
+        the same unit with the next sequence numbers, emitted with ``range``
+        arithmetic. If a step raises, the state is restored and nothing is
+        added to ``out``.
 
         Returns:
             None if IDs were issued and no wait is needed, a :class:`Wait`,
@@ -281,21 +343,52 @@ class SnowflakeGenerator:
         skew = 0
         with self._lock:
             self._check_usable()
-            if not self._sync_lease():
+            now = self._now_ms()
+            if not self._sync_lease(now):
                 return _NEED_LEASE
-            now = self._clock.now_ms()
             cfg = self._step_cfg
-            if cfg.policy == "logical":
-                skew = skew_ms(self._state, now, cfg)
-            pairs, wait = step_batch(self._state, now, want, cfg)
-            if pairs:
-                ts, base, ss = self._time_shift, self._base, self._seq_shift
-                out.extend([(u << ts) | base | (s << ss) for u, s in pairs])
-                self._ids_generated += len(pairs)
-                last_unit = pairs[-1][0]
-                self._holder.note_issued(self._epoch_ms + last_unit * self._unit_ms)
+            state = self._state
+            saved = (state.last_unit, state.sequence, state.high_water_ms)
+            ts, base, ss = self._time_shift, self._base, self._seq_shift
+            max_seq = cfg.max_sequence
+            runs: list[range] = []
+            got = 0
+            wait: Wait | None = None
+            try:
+                while got < want:
+                    result = step(state, now, cfg)
+                    if isinstance(result, Wait):
+                        wait = result
+                        break
+                    if not runs:
+                        # All steps share one reading, so the first carries
+                        # the batch's skew (as the logical policy reports it).
+                        skew = result.backwards_ms
+                    seq = result.sequence
+                    # At a fixed reading every further step in this unit is
+                    # sequence + 1 until the unit is full: take that at once.
+                    last_seq = seq + min(max_seq - seq, want - got - 1)
+                    first = (result.unit << ts) | base
+                    runs.append(
+                        range(
+                            first + (seq << ss), first + ((last_seq + 1) << ss), 1 << ss
+                        )
+                    )
+                    state.sequence = last_seq
+                    got += last_seq - seq + 1
+            except BaseException:
+                state.last_unit, state.sequence, state.high_water_ms = saved
+                raise
+            if got:
+                for run in runs:
+                    out.extend(run)
+                self._ids_generated += got
+                self._holder.note_issued(
+                    self._epoch_ms + state.last_unit * self._unit_ms
+                )
                 if skew:
                     self._clock_backwards_events += 1
+                self._fast = True
             else:
                 skew = 0
             if wait is not None:
@@ -303,6 +396,8 @@ class SnowflakeGenerator:
                     self._clock_backwards_events += 1
                 else:
                     self._sequence_waits += 1
+                    if wait.reason == "sequence":
+                        wait = self._until_next_unit(wait)
         if skew and self._on_clock_skew is not None:
             self._on_clock_skew(skew)
         return wait
@@ -335,6 +430,16 @@ class SnowflakeGenerator:
 
     # -- issuing IDs ---------------------------------------------------------
 
+    # next_id() and anext_id() share the same inline fast path; keep the two
+    # copies identical. It runs under the lock and handles only the common
+    # case: the generator was already checked (self._fast), the lease is the
+    # installed one at this clock reading, and the clock is in the last
+    # issued unit with sequence room left, or in a later unit within the time
+    # bits. It updates the state exactly as ``step`` would. Anything else
+    # (clock behind, sequence exhausted, epoch or time-bit errors, lease
+    # change or fence, closed, forked) falls through to the checked path
+    # unchanged. self._lock is read on every call: the fork hook replaces it.
+
     def next_id(self) -> SnowflakeID:
         """Return the next ID, blocking if the sequence is exhausted.
 
@@ -346,7 +451,45 @@ class SnowflakeGenerator:
             TimeExhaustedError: The time bits are exhausted.
             ClockMovedBackwardsError: The clock moved back beyond the policy.
         """
-        self._check_sync_allowed()
+        if self._async_provider:
+            raise TypeError(_ASYNC_ONLY_MSG)
+        with self._lock:
+            if self._fast:
+                if self._system_clock:
+                    now = time.time_ns() // 1_000_000
+                else:
+                    now = self._clock.now_ms()
+                if self._static or (
+                    self._has_peek_at and self._holder.peek_at(now) is self._lease  # type: ignore[attr-defined]
+                ):
+                    state = self._state
+                    elapsed = now - self._epoch_ms
+                    unit = elapsed // self._unit_ms
+                    last = state.last_unit
+                    if unit == last:
+                        seq = state.sequence
+                        if seq < self._max_sequence:
+                            state.sequence = seq = seq + 1
+                            if elapsed > state.high_water_ms:
+                                state.high_water_ms = elapsed
+                            self._ids_generated += 1
+                            new_id = (
+                                (unit << self._time_shift)
+                                | self._base
+                                | (seq << self._seq_shift)
+                            )
+                            return new_id  # type: ignore[return-value]
+                    elif last < unit <= self._max_unit:
+                        state.last_unit = unit
+                        state.sequence = 0
+                        if elapsed > state.high_water_ms:
+                            state.high_water_ms = elapsed
+                        self._ids_generated += 1
+                        self._holder.note_issued(self._epoch_ms + unit * self._unit_ms)
+                        return (unit << self._time_shift) | self._base  # type: ignore[return-value]
+        return self._next_id_checked()
+
+    def _next_id_checked(self) -> SnowflakeID:
         while True:
             result = self._attempt()
             if isinstance(result, int):
@@ -370,6 +513,43 @@ class SnowflakeGenerator:
         """
         if self._async_provider:
             self._check_loop()
+        with self._lock:
+            if self._fast:
+                if self._system_clock:
+                    now = time.time_ns() // 1_000_000
+                else:
+                    now = self._clock.now_ms()
+                if self._static or (
+                    self._has_peek_at and self._holder.peek_at(now) is self._lease  # type: ignore[attr-defined]
+                ):
+                    state = self._state
+                    elapsed = now - self._epoch_ms
+                    unit = elapsed // self._unit_ms
+                    last = state.last_unit
+                    if unit == last:
+                        seq = state.sequence
+                        if seq < self._max_sequence:
+                            state.sequence = seq = seq + 1
+                            if elapsed > state.high_water_ms:
+                                state.high_water_ms = elapsed
+                            self._ids_generated += 1
+                            new_id = (
+                                (unit << self._time_shift)
+                                | self._base
+                                | (seq << self._seq_shift)
+                            )
+                            return new_id  # type: ignore[return-value]
+                    elif last < unit <= self._max_unit:
+                        state.last_unit = unit
+                        state.sequence = 0
+                        if elapsed > state.high_water_ms:
+                            state.high_water_ms = elapsed
+                        self._ids_generated += 1
+                        self._holder.note_issued(self._epoch_ms + unit * self._unit_ms)
+                        return (unit << self._time_shift) | self._base  # type: ignore[return-value]
+        return await self._anext_id_checked()
+
+    async def _anext_id_checked(self) -> SnowflakeID:
         while True:
             result = self._attempt()
             if isinstance(result, int):
@@ -385,12 +565,15 @@ class SnowflakeGenerator:
         """Return ``n`` strictly increasing IDs.
 
         Takes the lock once per run of IDs that fits the current time unit
-        (and sequence space), not once per ID.
+        (and sequence space), not once per ID. ``next_ids(1)`` is
+        :meth:`next_id` in a list.
 
         Raises:
             ValueError: ``n`` is less than 1.
             TypeError: The provider is async-only; use :meth:`anext_ids`.
         """
+        if n == 1:
+            return [self.next_id()]
         if n < 1:
             raise ValueError(f"n must be >= 1, got {n}")
         self._check_sync_allowed()
@@ -410,6 +593,8 @@ class SnowflakeGenerator:
         Raises:
             ValueError: ``n`` is less than 1.
         """
+        if n == 1:
+            return [await self.anext_id()]
         if n < 1:
             raise ValueError(f"n must be >= 1, got {n}")
         if self._async_provider:
@@ -457,6 +642,7 @@ class SnowflakeGenerator:
             if self._closed:
                 return False
             self._closed = True
+            self._fast = False
             return True
 
     def close(self) -> None:
@@ -524,6 +710,7 @@ class SnowflakeGenerator:
         before the next ID.
         """
         self._lock = threading.Lock()
+        self._fast = False
         self._forked = True
         if not self._static:
             self._lease = None

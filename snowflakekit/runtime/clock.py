@@ -15,12 +15,23 @@ from ..errors import ConfigError
 if TYPE_CHECKING:
     from ..core.config import ClockKind
 
-__all__ = ["Clock", "MonotonicClock", "SystemClock", "make_clock"]
+__all__ = ["Clock", "MonotonicClock", "SystemClock", "make_clock", "sub_ms_reader"]
 
 
 @runtime_checkable
 class Clock(Protocol):
-    """What a generator and a lease manager need from a clock."""
+    """What a generator and a lease manager need from a clock.
+
+    A clock may also define ``now_ns() -> int``: the same wall clock as
+    ``now_ms()`` in Unix epoch nanoseconds. When the sequence of a time unit
+    is used up, the generator then sleeps only until the next unit starts
+    instead of a whole unit. It is optional (not a protocol member, so
+    existing clocks still match) and only used when the class that defines
+    ``now_ms`` also defines ``now_ns`` (see :func:`sub_ms_reader`); without
+    it the generator sleeps from the last whole millisecond. A wrong
+    sub-millisecond reading only makes the wait too short or too long; the
+    generator re-checks the clock after every wait.
+    """
 
     def now_ms(self) -> int:
         """Return the wall-clock time in Unix epoch milliseconds."""
@@ -107,6 +118,10 @@ class SystemClock:
         """Return the wall-clock time in Unix epoch milliseconds."""
         return time.time_ns() // 1_000_000
 
+    def now_ns(self) -> int:
+        """Return the wall-clock time in Unix epoch nanoseconds."""
+        return time.time_ns()
+
     def monotonic(self) -> float:
         """Return monotonic seconds that include time spent suspended."""
         return _monotonic()
@@ -148,6 +163,11 @@ class MonotonicClock:
         elapsed = self._base.monotonic() - self._anchor_mono
         return self._anchor_ms + int(elapsed * 1000)
 
+    def now_ns(self) -> int:
+        """Return the anchored wall time in Unix epoch nanoseconds."""
+        elapsed = self._base.monotonic() - self._anchor_mono
+        return self._anchor_ms * 1_000_000 + int(elapsed * 1_000_000_000)
+
     def monotonic(self) -> float:
         """Return the base clock's monotonic seconds."""
         return self._base.monotonic()
@@ -162,6 +182,32 @@ class MonotonicClock:
 
     def __repr__(self) -> str:
         return f"MonotonicClock(base={self._base!r})"
+
+
+def sub_ms_reader(clock: Clock) -> Callable[[], int] | None:
+    """Return ``clock.now_ns`` if it reads the same clock as ``clock.now_ms``.
+
+    That is assumed only when both methods resolve to the same class in
+    ``type(clock).__mro__`` and neither is replaced on the instance. A
+    subclass that overrides only one of them (an offset or frozen test
+    clock, say) gets None, so ``now_ns`` cannot disagree with the time the
+    IDs are stamped with.
+
+    Returns:
+        The bound ``now_ns`` method, or None.
+    """
+    attrs = getattr(clock, "__dict__", {})
+    if "now_ms" in attrs or "now_ns" in attrs:
+        return None
+    owners: dict[str, type] = {}
+    for klass in type(clock).__mro__:
+        for name in ("now_ms", "now_ns"):
+            if name not in owners and name in vars(klass):
+                owners[name] = klass
+    if "now_ns" not in owners or owners.get("now_ms") is not owners["now_ns"]:
+        return None
+    reader: Callable[[], int] = clock.now_ns  # type: ignore[attr-defined]
+    return reader
 
 
 def make_clock(kind: ClockKind) -> Clock:
