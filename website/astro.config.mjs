@@ -15,7 +15,8 @@ export default defineConfig({
       title: 'snowflakekit',
       description:
         'Configurable Snowflake IDs for Python with worker-ID leases, self-fencing, clock and fork safety.',
-      logo: { src: './src/assets/logo.svg', alt: 'snowflakekit' },
+      logo: { light: './src/assets/logo-light.svg', dark: './src/assets/logo-dark.svg', alt: 'snowflakekit' },
+      expressiveCode: { themes: ['github-dark-dimmed', 'github-light'] },
       favicon: '/favicon.svg',
       head: [
         { tag: 'meta', attrs: { property: 'og:image', content: `${site}${base}/og.png` } },

@@ -1,19 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0c1822"/><stop offset="1" stop-color="#06364a"/></linearGradient>
-  </defs>
-  <rect width="1200" height="630" fill="url(#bg)"/>
-  <g transform="translate(80 80) scale(1.1)" fill="none" stroke="#2BB3E8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M32 4 56 18v28L32 60 8 46V18z"/><path d="M32 14v36M16.4 23l31.2 18M47.6 23 16.4 41"/><circle cx="32" cy="32" r="4" fill="#2BB3E8"/>
+  <rect width="1200" height="630" fill="#000"/>
+  <rect x="0.5" y="0.5" width="1199" height="629" fill="none" stroke="#222"/>
+  <g transform="translate(80 76)" fill="#ededed">
+    <rect y="8" width="30" height="18" rx="3"/><rect x="33" y="8" width="7" height="18" rx="2" opacity=".6"/><rect x="43" y="8" width="11" height="18" rx="3" opacity=".35"/>
   </g>
-  <text x="165" y="130" font-family="DejaVu Sans, sans-serif" font-weight="700" font-size="40" fill="#f3fbff">snowflakekit</text>
-  <text x="80" y="290" font-family="DejaVu Sans, sans-serif" font-weight="700" font-size="68" fill="#f3fbff">Snowflake IDs for Python</text>
-  <text x="80" y="370" font-family="DejaVu Sans, sans-serif" font-size="38" fill="#8fdcf7">The modern alternative to snowflake-id</text>
-  <text x="80" y="430" font-family="DejaVu Sans, sans-serif" font-size="28" fill="#b2c4ce">Thread-safe · async · fork-safe · worker-ID leases</text>
-  <g transform="translate(80 500)" font-family="DejaVu Sans Mono, monospace" font-weight="700" font-size="22" fill="#06202e">
-    <rect width="500" height="52" fill="#5fd0f5" rx="6"/><text x="150" y="33">time 41</text>
-    <rect x="504" width="60" height="52" fill="#8fe3c4"/><text x="518" y="33">n5</text>
-    <rect x="568" width="60" height="52" fill="#f2d27a"/><text x="582" y="33">w5</text>
-    <rect x="632" width="148" height="52" fill="#f1a98a" rx="6"/><text x="660" y="33">seq 12</text>
+  <text x="152" y="102" font-family="Geist, DejaVu Sans, sans-serif" font-weight="600" font-size="34" fill="#ededed">snowflakekit</text>
+  <text x="80" y="300" font-family="Geist, DejaVu Sans, sans-serif" font-weight="600" font-size="88" letter-spacing="-3" fill="#ededed">Snowflake IDs</text>
+  <text x="80" y="395" font-family="Geist, DejaVu Sans, sans-serif" font-weight="600" font-size="88" letter-spacing="-3" fill="#8f8f8f">for Python.</text>
+  <text x="80" y="460" font-family="Geist, DejaVu Sans, sans-serif" font-size="30" fill="#a1a1a1">Thread-safe, async, fork-safe. Worker IDs leased and fenced.</text>
+  <g transform="translate(80 520)" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-weight="600" font-size="20">
+    <rect width="500" height="50" rx="5" fill="#ededed"/><text x="170" y="32" fill="#000">time 41</text>
+    <rect x="504" width="62" height="50" rx="3" fill="#2e2e2e"/><text x="522" y="32" fill="#c9c9c9">n5</text>
+    <rect x="570" width="62" height="50" rx="3" fill="#2e2e2e"/><text x="588" y="32" fill="#c9c9c9">w5</text>
+    <rect x="636" width="150" height="50" rx="5" fill="#8f8f8f"/><text x="668" y="32" fill="#000">seq 12</text>
   </g>
 </svg>
