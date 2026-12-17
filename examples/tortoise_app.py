@@ -6,6 +6,7 @@ import asyncio
 
 from tortoise import Model, Tortoise, fields
 
+from snowflakekit import SnowflakeGenerator, set_default_generator
 from snowflakekit.integrations.tortoise import SnowflakeField
 
 
@@ -21,8 +22,12 @@ async def main() -> None:
     await Tortoise.init(db_url="sqlite://:memory:", modules={"models": ["__main__"]})
     await Tortoise.generate_schemas()
     try:
-        order = await Order.create(name="first")
-        print(order.id)
+        # Register once at startup. Use a lease provider (for example
+        # worker_ids=SlotProvider()) when several processes issue IDs.
+        async with SnowflakeGenerator(worker_ids=0) as gen:
+            set_default_generator(gen)
+            order = await Order.create(name="first")
+            print(order.id)
     finally:
         await Tortoise.close_connections()
 

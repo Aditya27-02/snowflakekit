@@ -108,9 +108,9 @@ Pass `worker_ids=` to `SnowflakeGenerator`. It takes an int, a `(node, worker)` 
 | `SlotProvider(dir)` | none | Several processes on one host (gunicorn, `multiprocessing`). Uses `flock` on Linux and macOS. |
 | `K8sOrdinalProvider()` | none | A Kubernetes StatefulSet. Reads the pod ordinal. |
 | `HostnameHashProvider()`, `PrivateIPProvider()` | none | Small fleets where a collision is acceptable. The birthday-collision numbers are in [docs/worker-ids.md](docs/worker-ids.md). |
-| `RedisProvider(client)`, `AsyncRedisProvider(client)` | `redis` | You already run Redis. |
+| `RedisProvider(client)`, `RedisProvider.from_url(url)`, `AsyncRedisProvider(url)` | `redis` | You already run Redis. |
 | `PostgresProvider(conninfo)` | `postgres` | Postgres with `psycopg`. |
-| `AsyncPostgresProvider(dsn)` or `AsyncPostgresProvider(pool=pool)` | `asyncpg` | Postgres with `asyncpg`, for `anext_id()`. |
+| `AsyncPostgresProvider(dsn)` | `asyncpg` | Postgres with `asyncpg`. |
 | `MySQLProvider(host=..., ...)` | `mysql` | MySQL or MariaDB. |
 | `ZooKeeperProvider(client)` | `zookeeper` | ZooKeeper (`kazoo`). |
 | `EtcdProvider(client)` | `etcd` | etcd (`etcd3gw`). |
@@ -141,6 +141,8 @@ provider = RedisProvider(redis.Redis(), namespace="orders", ttl_s=30)
 with SnowflakeGenerator(worker_ids=provider) as gen:
     print(gen.next_id())
 ```
+
+Async providers (`AsyncRedisProvider`, `AsyncPostgresProvider`) take a URL or DSN and do their lease I/O on a thread the library owns, with its own event loop. A blocked event loop in your app does not stop lease renewal, while a frozen process still stops issuing IDs before its lease could pass to someone else. Call `await gen.astart()` at startup (for example in the app's lifespan) and `await gen.aclose()` at shutdown; both `next_id()` and `anext_id()` work.
 
 To write your own provider for something else (Consul, a database you already have), see [docs/worker-ids.md](docs/worker-ids.md).
 
@@ -208,7 +210,7 @@ print(order.model_dump_json())  # {"id":"310931223683792896"}
 assert Order.model_validate_json('{"id": "42"}').id == 42
 ```
 
-SQLAlchemy (extra `sqlalchemy`) gets a `BIGINT` primary key whose default is `gen.next_id`; `snowflake_column(gen)` does the same for classic `Column` mappings:
+SQLAlchemy (extra `sqlalchemy`) gets a `BIGINT` primary key whose default draws an ID from a generator; `snowflake_column(gen)` does the same for classic `Column` mappings. Pass a generator, as here, or nothing to use the registry default (see below):
 
 ```python
 from sqlalchemy import create_engine
@@ -259,7 +261,17 @@ class Order(Model):
     id = SnowflakeField(primary_key=True)
 ```
 
-Both use a shared generator built from `SnowflakeConfig.from_env()` unless you pass `generator=`. FastAPI lifespan wiring, async engines and `pydantic-settings` are covered in [docs/integrations.md](docs/integrations.md); a complete FastAPI app is in [examples/fastapi_app.py](examples/fastapi_app.py).
+The fields (and SQLAlchemy's `snowflake_column`) do not hold a generator. They look one up in a process-global registry on every insert, so a model can be declared at import time and the real generator created at startup. Register it once, before the first insert (Django: `AppConfig.ready()`; FastAPI: the lifespan):
+
+```python
+from snowflakekit import SnowflakeGenerator, new_id, set_default_generator
+
+with SnowflakeGenerator(worker_ids=3) as gen:
+    set_default_generator(gen)
+    print(gen.parse(new_id()).worker_id)  # 3
+```
+
+`new_id()` also works as `default=` or `default_factory=` in any other ORM, and `override_generator(gen)` swaps the generator in tests. With nothing registered, a fallback built from `SnowflakeConfig.from_env()` is used, and it warns (`InsecureWorkerIdWarning`) when no worker ID is set, because every process would then issue worker 0. FastAPI lifespan wiring, async engines and `pydantic-settings` are covered in [docs/integrations.md](docs/integrations.md); a complete FastAPI app is in [examples/fastapi_app.py](examples/fastapi_app.py).
 
 ## Command line
 

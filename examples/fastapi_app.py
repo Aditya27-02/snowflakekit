@@ -24,7 +24,10 @@ class Item(BaseModel):
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Create the generator at startup and close it at shutdown."""
     # Every process needs its own worker ID: set WORKER_ID per process, or
-    # pass a lease provider (see docs/worker-ids.md).
+    # pass a lease provider (see docs/worker-ids.md), for example
+    # AsyncRedisProvider(os.environ["REDIS_URL"]), and then call
+    # "await app.state.generator.astart()" here so the first request does
+    # not wait for the lease.
     app.state.generator = SnowflakeGenerator(
         SnowflakeConfig.from_env(), worker_ids=int(os.environ.get("WORKER_ID", "0"))
     )

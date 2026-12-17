@@ -824,3 +824,153 @@ def test_handover_floor_ahead_of_clock_names_cross_host_skew() -> None:
         g.next_id()
     assert "50 ms ahead of this host's clock" in str(info.value)
     assert "NTP" in str(info.value)
+
+
+# -- async callers share one ensure() call per loop -----------------------------
+
+
+class _GatedProvider:
+    """Sync provider whose acquire blocks until ``gate`` is set."""
+
+    def __init__(self, fail: BaseException | None = None) -> None:
+        self.gate = threading.Event()
+        self.fail = fail
+
+    def acquire(self, config: SnowflakeConfig) -> Lease:
+        assert self.gate.wait(10)
+        if self.fail is not None:
+            raise self.fail
+        return Lease(node_id=1, worker_id=2)
+
+    def renew(self, lease: Lease, last_timestamp_ms: int) -> Lease:
+        return lease
+
+    def release(self, lease: Lease, last_timestamp_ms: int) -> None:
+        pass
+
+
+class _EnsureCounter:
+    """Wraps ``holder.ensure`` and counts calls running at the same time."""
+
+    def __init__(self, gen: SnowflakeGenerator) -> None:
+        self.calls = 0
+        self.running = 0
+        self.max_running = 0
+        self._lock = threading.Lock()
+        real = gen._holder.ensure
+
+        def ensure() -> Lease:
+            with self._lock:
+                self.calls += 1
+                self.running += 1
+                self.max_running = max(self.max_running, self.running)
+            try:
+                return real()
+            finally:
+                with self._lock:
+                    self.running -= 1
+
+        gen._holder.ensure = ensure  # type: ignore[method-assign]
+
+
+async def _until(predicate: Callable[[], bool]) -> None:
+    for _ in range(500):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
+
+
+async def test_concurrent_async_callers_share_one_ensure_thread() -> None:
+    provider = _GatedProvider()
+    gen = SnowflakeGenerator(worker_ids=provider)
+    counter = _EnsureCounter(gen)
+    tasks: list[asyncio.Task[object]] = [
+        asyncio.create_task(gen.anext_id()) for _ in range(48)
+    ]
+    tasks.append(asyncio.create_task(gen.anext_ids(3)))
+    tasks.append(asyncio.create_task(gen.astart()))
+    await _until(lambda: counter.calls >= 1)
+    await asyncio.sleep(0.1)  # give any extra executor threads time to enter
+    assert counter.max_running == 1
+    provider.gate.set()
+    results = await asyncio.wait_for(asyncio.gather(*tasks), 10)
+    ids = [r for r in results[:48]] + list(results[48])  # type: ignore[call-overload]
+    assert len(set(ids)) == 51
+    assert counter.max_running == 1
+    await gen.aclose()
+
+
+async def test_failed_shared_ensure_raises_in_every_waiter() -> None:
+    provider = _GatedProvider(fail=OSError("backend down"))
+    gen = SnowflakeGenerator(worker_ids=provider)
+    counter = _EnsureCounter(gen)
+    tasks = [asyncio.create_task(gen.anext_id()) for _ in range(20)]
+    await _until(lambda: counter.calls >= 1)
+    provider.gate.set()
+    results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 10)
+    assert all(isinstance(r, Exception) for r in results)
+    assert len({id(r) for r in results}) == 1
+    assert counter.calls == 1
+    await gen.aclose()
+
+
+async def test_cancelled_waiter_leaves_the_others_and_the_call_running() -> None:
+    provider = _GatedProvider()
+    gen = SnowflakeGenerator(worker_ids=provider)
+    counter = _EnsureCounter(gen)
+    tasks = [asyncio.create_task(gen.anext_id()) for _ in range(10)]
+    await _until(lambda: counter.calls >= 1)
+    tasks[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[0]
+    provider.gate.set()
+    ids = await asyncio.wait_for(asyncio.gather(*tasks[1:]), 10)
+    assert len(set(ids)) == 9
+    assert counter.calls == 1
+    await gen.aclose()
+
+
+def test_failed_ensure_with_all_waiters_cancelled_is_retrieved() -> None:
+    import gc
+
+    provider = _GatedProvider(fail=OSError("backend down"))
+    gen = SnowflakeGenerator(worker_ids=provider)
+    counter = _EnsureCounter(gen)
+    contexts: list[dict[str, object]] = []
+
+    async def main() -> None:
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _loop, context: contexts.append(context)
+        )
+        tasks = [asyncio.create_task(gen.anext_id()) for _ in range(5)]
+        await _until(lambda: counter.calls >= 1)
+        flight = gen._ensure_flight
+        assert flight is not None
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        provider.gate.set()
+        await asyncio.wait_for(asyncio.wait([flight[1]]), 10)
+        del flight, tasks
+        gen._ensure_flight = None
+        gc.collect()
+
+    asyncio.run(main())
+    gen.close()
+    assert not [c for c in contexts if "never retrieved" in str(c.get("message"))]
+
+
+def test_async_ensure_works_across_event_loops() -> None:
+    provider = _GatedProvider()
+    provider.gate.set()
+    gen = SnowflakeGenerator(worker_ids=provider)
+    counter = _EnsureCounter(gen)
+    first = asyncio.run(gen.anext_id())
+    asyncio.run(gen.astart())  # the first loop's finished call is not reused
+    second = asyncio.run(gen.anext_id())
+    assert second > first
+    assert counter.calls == 2
+    gen._after_fork_in_child()
+    assert gen._ensure_flight is None
+    gen.close()

@@ -76,7 +76,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-from snowflakekit import SnowflakeConfig, SnowflakeGenerator
+from snowflakekit import SnowflakeConfig, SnowflakeGenerator, set_default_generator
 from snowflakekit.integrations.pydantic import SnowflakeIDStr
 from snowflakekit.providers.slots import SlotProvider
 
@@ -90,6 +90,7 @@ class Order(BaseModel):
 async def lifespan(app: FastAPI):
     generator = SnowflakeGenerator(SnowflakeConfig(), worker_ids=SlotProvider())
     await generator.astart()
+    set_default_generator(generator)  # ORM fields and new_id() find it here
     app.state.generator = generator
     yield
     await generator.aclose()
@@ -104,7 +105,7 @@ async def create_order(total: int) -> Order:
     return Order(id=order_id, total=total)  # JSON: {"id": "1234...", "total": 5}
 ```
 
-`anext_id()` never blocks the event loop: a sequence wait uses `asyncio.sleep`, and a lease provider that is synchronous runs in a worker thread. `SlotProvider` is a sync provider; for an async backend use `AsyncRedisProvider` or `AsyncPostgresProvider` (see [worker IDs](worker-ids.md)). With a pre-fork server, read [clock, fork and fencing](clock-fork-fencing.md) first.
+`anext_id()` never blocks the event loop: a sequence wait uses `asyncio.sleep`, and a lease provider that is synchronous runs in a worker thread. `SlotProvider` is a sync provider; for an async backend use `AsyncRedisProvider` or `AsyncPostgresProvider` (see [worker IDs](worker-ids.md)). `set_default_generator` makes the same generator available to ORM fields and `new_id()` (see [the generator registry](#the-generator-registry)). With a pre-fork server, read [clock, fork and fencing](clock-fork-fencing.md) first.
 
 ## The generator registry
 
@@ -118,11 +119,11 @@ with SnowflakeGenerator(worker_ids=3) as gen:
     print(gen.parse(new_id()).worker_id)  # 3
 ```
 
-- `set_default_generator(gen, name="default", replace=False)` registers a generator. It is set-once. A second, different open generator under the same name raises `RuntimeError`, unless you pass `replace=True`. Registering the same object again does nothing. A generator that was closed counts as not registered, so a lifespan that creates, registers and closes a generator can run again in the same process.
+- `set_default_generator(gen, name="default", replace=False)` registers a generator. It is set-once. A second, different open generator under the same name raises `RuntimeError`, unless you pass `replace=True`. Registering the same object again does nothing. A generator that was closed counts as not registered *for `set_default_generator`*, so a lifespan that creates, registers and closes a generator can run again in the same process. `get_generator()` is different: it still returns the closed generator, and `new_id()` then raises `RuntimeError` instead of falling back. Register the next generator before the next ID is needed.
 - `get_generator(name="default")` returns it. With nothing registered, the name `"default"` builds one shared fallback from `SnowflakeConfig.from_env()`. Any other name raises `LookupError`.
 - `new_id()` takes no arguments, so it works as `default=` or `default_factory=` in any ORM or dataclass. `id_factory("orders")` does the same for a named generator.
 
-**The safety latch.** Once the environment fallback has handed out a generator, `set_default_generator` for `"default"` raises `RuntimeError`. IDs issued before the switch used a different worker ID. Call `set_default_generator` at startup, before the first insert. If you really want the switch, pass `replace=True`.
+**The safety latch.** Once `get_generator()` has handed out the environment fallback (any call does, even if no ID was issued from it yet), `set_default_generator` for `"default"` raises `RuntimeError`, because IDs from the fallback may carry a different worker ID. Call `set_default_generator` at startup, before the first insert. If you really want the switch, pass `replace=True`.
 
 **Named generators.** Register more than one generator with `name=`, and point a field at one with `generator="orders"`.
 
@@ -188,10 +189,16 @@ from snowflakekit.providers.slots import SlotProvider
 
 class ShopConfig(AppConfig):
     name = "shop"
+    _registered = False
 
     def ready(self) -> None:
+        if ShopConfig._registered:  # ready() can run more than once
+            return
+        ShopConfig._registered = True
         set_default_generator(SnowflakeGenerator(worker_ids=SlotProvider()))
 ```
+
+`ready()` can run more than once in a process (some test runners and reloaders do this). A second, different open generator would raise `RuntimeError`, so guard the call as above. `set_default_generator(gen, replace=True)` also works, but it leaves the replaced generator open (and its lease held) until you close it yourself, so prefer the guard.
 
 The field takes `generator=` as a generator object, a registry name (`"orders"`), or nothing for the registry default. It is looked up on every insert. The generator and the name never appear in migrations.
 

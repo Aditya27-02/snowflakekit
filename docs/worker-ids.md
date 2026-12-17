@@ -53,6 +53,7 @@ Anything else is a provider: an object with `acquire(config)`, `renew(lease, las
 | Kubernetes StatefulSet | `K8sOrdinalProvider` | static | Pod ordinals are stable and unique inside the set. |
 | Kubernetes Deployment | `RedisProvider`, `PostgresProvider`, `MySQLProvider`, `ZooKeeperProvider` or `EtcdProvider` | lease | Pod names are random and replaced on every rollout. Use the backend you already run. |
 | Autoscaling groups, many hosts | Same lease providers as above | lease | Slots return to the pool when an instance dies. |
+| Async application (FastAPI, asyncio) | `AsyncRedisProvider` or `AsyncPostgresProvider`, or any sync lease provider above | lease | Async providers do their I/O on a library thread; call `await gen.astart()` at startup and use `anext_id()`. See [async providers](#async-providers). |
 | Several StatefulSets or clusters | `CompositeProvider(node=..., worker=...)` | mixed | One part picks the node, the other the worker. |
 | Local tests | `MemoryRegistry` from `snowflakekit.testing` | lease (in memory) | Deterministic, driven by `FakeClock`. |
 
@@ -224,31 +225,37 @@ Because expiry follows the database host's clock, a forward step of that clock (
 
 ### `AsyncPostgresProvider` (asyncpg)
 
-The same table and lease semantics as `PostgresProvider`, but with coroutine `acquire`, `renew` and `release` on top of asyncpg. Use it with `anext_id()` in an async application that already runs asyncpg. Install: `pip install 'snowflakekit[asyncpg]'`. Import it from `snowflakekit.providers.asyncpg`. A generator with an async provider must use `astart()`, `anext_id()` and `aclose()`; the sync methods raise `TypeError`. Psycopg and asyncpg providers can share a table and namespace. A provider built on a `pool` raises `ProviderError` in a forked child; create a new pool there or pass `dsn`.
+The same table and lease semantics as `PostgresProvider`, but with coroutine `acquire`, `renew` and `release` on top of asyncpg, for an application that already runs asyncpg. Install: `pip install 'snowflakekit[asyncpg]'`. Import it from `snowflakekit.providers.asyncpg`. Pass a `dsn`; each call opens its own connection, runs one short transaction and closes it. Driver options go in `connect_kwargs=` (passed to `asyncpg.connect`, for example `ssl=` or `server_settings=`; `timeout` defaults to `ttl_s / 6`). For full control (rotating passwords, a custom SSL context) pass `connect=` instead of `dsn`: an async function with no arguments that returns an asyncpg connection; it is called on the library's I/O thread for each call, must finish within `ttl_s / 6` seconds, and the provider closes the connection afterwards. There is no query timeout, only the connect timeout, so a hung server can hold one call for up to `ttl_s` (see [async providers](#async-providers)). A `pool` is not accepted (`TypeError`): an asyncpg pool belongs to the event loop that created it, and the provider runs on the library's own I/O thread (see [async providers](#async-providers)). Psycopg and asyncpg providers can share a table and namespace.
+
+PgBouncer: point the `dsn` at PgBouncer. You need no client-side pool: each lease call is one short transaction on its own connection, about one every `ttl_s / 3` seconds per generator, and the provider keeps no session state (no `SET`, advisory locks, `LISTEN` or temporary tables; the isolation level is set per transaction). With transaction pooling, pass `connect_kwargs={"statement_cache_size": 0}` so asyncpg does not reuse named prepared statements across server connections. Do not put `server_settings=` in `connect_kwargs` behind PgBouncer: asyncpg sends those as startup parameters, and PgBouncer rejects them unless `ignore_startup_parameters` lists them.
 
 ### `RedisProvider` and `AsyncRedisProvider`
 
-Each slot is a key holding the owner token with a millisecond TTL. Acquire, renew and release are each one Lua script, so ownership cannot change between the check and the write. The last issued timestamp for each slot lives in a hash. Pass a client you already have:
+Each slot is a key holding the owner token with a millisecond TTL. Acquire, renew and release are each one Lua script, so ownership cannot change between the check and the write. The last issued timestamp for each slot lives in a hash. `RedisProvider` takes a sync client you already have, or builds one with `RedisProvider.from_url(url)`. `AsyncRedisProvider` takes the URL and builds its own async client on first use:
 
 ```python no-run
 import redis
-import redis.asyncio
 
 from snowflakekit import SnowflakeConfig, SnowflakeGenerator
 from snowflakekit.providers.redis import AsyncRedisProvider, RedisProvider
 
 sync_gen = SnowflakeGenerator(
     SnowflakeConfig(),
-    worker_ids=RedisProvider(redis.Redis(host="redis"), namespace="orders"),
+    worker_ids=RedisProvider(redis.Redis(host="redis", socket_timeout=5), namespace="orders"),
+)
+
+from_url_gen = SnowflakeGenerator(
+    SnowflakeConfig(),
+    worker_ids=RedisProvider.from_url("redis://redis:6379/0", namespace="orders"),
 )
 
 async_gen = SnowflakeGenerator(
     SnowflakeConfig(),
-    worker_ids=AsyncRedisProvider(redis.asyncio.Redis(host="redis"), namespace="orders"),
+    worker_ids=AsyncRedisProvider("redis://redis:6379/0", namespace="orders"),
 )
 ```
 
-Install: `pip install 'snowflakekit[redis]'`. Create the client with `socket_timeout` and `socket_connect_timeout` well below `ttl_s` (for example `ttl_s / 6`); redis-py before 8 has no socket timeout by default, and the provider emits `InsecureWorkerIdWarning` when it can see that the client has none. The owner token is stored as the slot key's value; the default is `"<hostname>:<pid>:<uuid4>"`, so anyone who can read the key learns the host and process. Pass `owner=` to use your own token (unique per holder). Limits: namespaces must not contain `{` or `}` (they are Redis Cluster hash tags, which keep all keys of a namespace on one node). When the table is nearly full an acquire costs O(capacity) inside Redis. Redis is not a consensus system: a failover to a replica that missed the write, or an operator deleting a key, can free a slot while its holder still believes it owns it (see the residual window in [clock, fork and fencing](clock-fork-fencing.md)). Known limits:
+Install: `pip install 'snowflakekit[redis]'`. A client you pass in should have `socket_timeout` and `socket_connect_timeout` well below `ttl_s` (for example `ttl_s / 6`); redis-py before 8 has no socket timeout by default, and the provider emits `InsecureWorkerIdWarning` when it can see that the client has none. `RedisProvider.from_url` and `AsyncRedisProvider` set them for you (`ttl_s / 6` per reply and to connect); pass `socket_timeout=`, `socket_connect_timeout=` or other `redis.from_url` keyword arguments to change them. `AsyncRedisProvider` refuses a client instance with `TypeError`, because an async client belongs to the event loop that uses it; to build the client yourself, pass `client_factory=`, a function with no arguments that returns a `redis.asyncio.Redis` (it is called on the loop that will use it). The owner token is stored as the slot key's value; the default is `"<hostname>:<pid>:<uuid4>"`, so anyone who can read the key learns the host and process. Pass `owner=` to use your own token (unique per holder). Limits: namespaces must not contain `{` or `}` (they are Redis Cluster hash tags, which keep all keys of a namespace on one node). When the table is nearly full an acquire costs O(capacity) inside Redis. Redis is not a consensus system: a failover to a replica that missed the write, or an operator deleting a key, can free a slot while its holder still believes it owns it (see the residual window in [clock, fork and fencing](clock-fork-fencing.md)). Known limits:
 
 - Redis decides expiry on its own clock. A server clock step forward (or a large `TIME` jump after a restart) can expire keys early; keep the Redis host on NTP with slewing.
 - Dragonfly runs the scripts only with `--default_lua_flags=allow-undeclared-keys`, because the acquire script touches slot keys it builds itself.
@@ -300,6 +307,17 @@ A lease provider can hold only as many generators as it has slots. With the defa
 | Redis | `socket_timeout`, `socket_connect_timeout` | at most `ttl_s / 6` |
 | etcd (`etcd3gw`) | `Etcd3Client(timeout=...)` | at most `ttl_s / 6` |
 | ZooKeeper (`kazoo`) | `KazooClient(timeout=...)` is the session timeout and the lease TTL; `connection_retry` and `command_retry` should have a bounded `max_delay` and `deadline` | session timeout of at least 10 s |
+
+### Async providers
+
+`AsyncRedisProvider`, `AsyncPostgresProvider` and any provider whose `acquire` is a coroutine do their lease I/O on a thread the library owns: one daemon thread per process, running its own event loop, started on first use. Your application's event loop never runs lease I/O. So:
+
+- A blocked event loop (CPU work, a sync call that should not be there) does not stop lease renewal, and ID generation keeps working when the loop is free again.
+- A whole-process freeze (`SIGSTOP`, a paused VM, a debugger) or a C extension that holds the GIL past the fence still fences the lease: nothing can renew it, so the generator stops issuing IDs before another process can take the slot. That is intended.
+- Sync and async methods both work with every provider. In async code use `await gen.astart()` at startup (for example in the app's lifespan) and `anext_id()` after it. `next_id()` on the event loop's thread also works, but its first lease acquire blocks the loop until the backend answers, and so does a long sequence wait; each case warns once with a `RuntimeWarning`.
+- Each call to the provider waits at most `ttl_s` seconds (acquire: at least 30 s) and then fails with `ProviderError`. A lease acquired after its caller gave up is released at once, except on Redis: if the cancel lands after the server already ran the acquire script, the slot stays held until its TTL runs out. That cannot cause duplicate IDs, it only delays reuse of the slot.
+- Sync `next_id()` on the event loop's thread, after the lease has been fenced (a failed renewal, a long freeze), blocks the loop until a renewal succeeds or fails. With Redis that takes up to about 2 x `socket_timeout` (the heartbeat's renewal holds the lease manager's lock, then a second renewal runs); with asyncpg up to `ttl_s`, because only the connect timeout is set. No warning is given. In async code use `await gen.anext_id()`, which waits in a worker thread and leaves the loop free.
+- The provider owns its connection: it gets a URL or DSN, not a client or pool made on your loop, because those belong to the loop that made them. In a forked child, the provider drops the parent's client without closing it (the sockets belong to the parent) and the child starts its own I/O thread.
 
 ## Trust model
 
@@ -375,7 +393,7 @@ class ConsulProvider:
         self.c.session.destroy(lease.token)
 ```
 
-Fencing applies to it with no extra work. The generator wraps any provider that is not static in a lease manager, which runs `renew` every `ttl / 3`, stops issuing IDs `ttl / 5` before `expires_at`, and floors the next holder's first ID at the `last_timestamp_ms` you return from `acquire`. Two things are yours to get right: the deadline must be conservative (read the monotonic clock before the request), and the backend must not free the slot before that deadline. The recipe above is a sketch: it keeps `last_ts` as a plain overwrite, which is not safe if a stale holder writes after a new one; a real provider stores the maximum with a compare-and-set. Validate your provider with `snowflakekit.testing.provider_conformance` (or `aprovider_conformance` for an async one).
+Fencing applies to it with no extra work. The generator wraps any provider that is not static in a lease manager, which runs `renew` every `ttl / 3`, stops issuing IDs `ttl / 5` before `expires_at`, and floors the next holder's first ID at the `last_timestamp_ms` you return from `acquire`. Two things are yours to get right: the deadline must be conservative (read the monotonic clock before the request), and the backend must not free the slot before that deadline. The recipe above is a sketch: it keeps `last_ts` as a plain overwrite, which is not safe if a stale holder writes after a new one; a real provider stores the maximum with a compare-and-set. Validate your provider with `snowflakekit.testing.provider_conformance` (or `aprovider_conformance` for an async one). An async provider runs on the library's own event loop thread (see [async providers](#async-providers)), so create its client inside the coroutines on first use, not in `__init__` on your application's loop. One I/O loop serves the whole process, so a blocking call inside an `async def` provider (sync I/O, `time.sleep`) stalls lease renewals for every generator in the process; use awaitable I/O only.
 
 ## Checklist
 

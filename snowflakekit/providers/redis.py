@@ -40,8 +40,10 @@ import math
 import os
 import random
 import socket
+import threading
 import uuid
 import warnings
+import weakref
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -398,7 +400,7 @@ class RedisProvider(_RedisLeases):
             clock: As for the constructor.
             owner: As for the constructor.
             socket_timeout: Seconds to wait for one reply. Default
-                ``ttl_s / 3``.
+                ``ttl_s / 6``.
             socket_connect_timeout: Seconds to wait for the TCP connect.
                 Default ``ttl_s / 6``.
             **client_kwargs: More keyword arguments for
@@ -414,7 +416,7 @@ class RedisProvider(_RedisLeases):
         ttl = ttl_s if isinstance(ttl_s, int | float) and ttl_s > 0 else 30.0
         client = redis.Redis.from_url(
             url,
-            socket_timeout=ttl / 3 if socket_timeout is None else socket_timeout,
+            socket_timeout=ttl / 6 if socket_timeout is None else socket_timeout,
             socket_connect_timeout=(
                 ttl / 6 if socket_connect_timeout is None else socket_connect_timeout
             ),
@@ -493,6 +495,16 @@ class RedisProvider(_RedisLeases):
         self._run("release", lambda: self._release_script(keys=keys, args=args))
 
 
+@dataclass(frozen=True, slots=True)
+class _LoopClient:
+    """An async client and its registered scripts, for one event loop."""
+
+    client: Any
+    acquire: Any
+    renew: Any
+    release: Any
+
+
 class AsyncRedisProvider(_RedisLeases):
     """Async :class:`RedisProvider` over ``redis.asyncio``.
 
@@ -500,11 +512,12 @@ class AsyncRedisProvider(_RedisLeases):
     the event loop it first runs on, and a generator runs async providers on
     the library's own I/O loop thread (so a blocked application loop cannot
     stop lease renewals), so a client made on the application's loop cannot
-    be handed in. Give the URL instead, or a ``client_factory``; the client
-    is created on first use, on the loop that uses it. When the provider is
-    used from a different event loop, or in a forked child, it drops the old
-    client without closing it (its sockets belong to the old loop or the
-    parent) and creates a new one.
+    be handed in. Give the URL instead, or a ``client_factory``; a client
+    is created on first use, on the loop that uses it, and kept for that
+    loop: used from several loops, the provider holds one client per loop.
+    Clients of closed or garbage-collected loops are dropped without
+    closing (their sockets belong to that loop), and so are all clients in
+    a forked child (they belong to the parent).
 
     Args:
         url: Redis URL, as for ``redis.asyncio.from_url``. Give exactly one
@@ -522,7 +535,7 @@ class AsyncRedisProvider(_RedisLeases):
             exposes the host name and process ID to anyone who can read the
             key.
         socket_timeout: Seconds to wait for one reply (``url`` only).
-            Default ``ttl_s / 3``.
+            Default ``ttl_s / 6``.
         socket_connect_timeout: Seconds to wait for the TCP connect (``url``
             only). Default ``ttl_s / 6``.
         **client_kwargs: More keyword arguments for
@@ -578,7 +591,7 @@ class AsyncRedisProvider(_RedisLeases):
             )
         self.url = url
         self._client_kwargs: dict[str, Any] = {
-            "socket_timeout": self.ttl_s / 3
+            "socket_timeout": self.ttl_s / 6
             if socket_timeout is None
             else socket_timeout,
             "socket_connect_timeout": self.ttl_s / 6
@@ -587,12 +600,14 @@ class AsyncRedisProvider(_RedisLeases):
             **client_kwargs,
         }
         self._client_factory = client_factory
+        # The last client made or used, for the ``client`` property.
         self._client: redis.asyncio.Redis | None = None
-        self._client_loop: asyncio.AbstractEventLoop | None = None
-        self._client_pid = 0
-        self._acquire_script: Any = None
-        self._renew_script: Any = None
-        self._release_script: Any = None
+        # One _LoopClient per event loop, all made in process _clients_pid.
+        self._clients: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, _LoopClient
+        ] = weakref.WeakKeyDictionary()
+        self._clients_pid = os.getpid()
+        self._clients_lock = threading.Lock()
 
     def __repr__(self) -> str:
         return (
@@ -605,21 +620,30 @@ class AsyncRedisProvider(_RedisLeases):
         """The client in use, or None before the first call."""
         return self._client
 
-    def _connect(self) -> None:
-        """Create the client for the running loop if there is none yet.
+    def _connect(self) -> _LoopClient:
+        """Return the running loop's client and scripts, made on first use.
 
-        A client made on another loop, or in the parent before a fork, is
-        dropped without closing: its connections belong to that loop or
-        process.
+        In a forked child the parent's clients are dropped without closing:
+        their connections belong to the parent. So are clients of loops that
+        were closed.
         """
         loop = asyncio.get_running_loop()
         pid = os.getpid()
-        if (
-            self._client is not None
-            and self._client_loop is loop
-            and self._client_pid == pid
-        ):
-            return
+        if self._clients_pid != pid:
+            # The old lock may have been held by a thread the child lacks.
+            self._clients_lock = threading.Lock()
+            self._clients = weakref.WeakKeyDictionary()
+            self._clients_pid = pid
+        with self._clients_lock:
+            found = self._clients.get(loop)
+            if found is None:
+                for old in [old for old in self._clients if old.is_closed()]:
+                    del self._clients[old]
+                found = self._clients[loop] = self._make_client()
+            self._client = found.client
+            return found
+
+    def _make_client(self) -> _LoopClient:
         if self._client_factory is not None:
             client = self._client_factory()
         else:
@@ -627,21 +651,20 @@ class AsyncRedisProvider(_RedisLeases):
 
             assert self.url is not None
             client = redis.asyncio.from_url(self.url, **self._client_kwargs)
-        self._acquire_script = client.register_script(_ACQUIRE_LUA)
-        self._renew_script = client.register_script(_RENEW_LUA)
-        self._release_script = client.register_script(_RELEASE_LUA)
-        self._client = client
-        self._client_loop = loop
-        self._client_pid = pid
+        return _LoopClient(
+            client,
+            client.register_script(_ACQUIRE_LUA),
+            client.register_script(_RENEW_LUA),
+            client.register_script(_RELEASE_LUA),
+        )
 
     def _acquire_call(
         self, *, keys: list[str], args: list[str | int]
     ) -> Awaitable[Any]:
-        return self._acquire_script(keys=keys, args=args)  # type: ignore[no-any-return]
+        return self._connect().acquire(keys=keys, args=args)  # type: ignore[no-any-return]
 
     async def _run(self, op: str, call: Callable[[], Awaitable[_T]]) -> _T:
         try:
-            self._connect()
             return await call()
         except self._redis_error as exc:
             _provider_error(op, exc)
@@ -690,7 +713,7 @@ class AsyncRedisProvider(_RedisLeases):
         token, keys, args = self._renew_call(lease, last_timestamp_ms)
         before = self.clock.monotonic()
         reply = await self._run(
-            "renew", lambda: self._renew_script(keys=keys, args=args)
+            "renew", lambda: self._connect().renew(keys=keys, args=args)
         )
         return self._renewed(reply, lease, token, before)
 
@@ -705,4 +728,6 @@ class AsyncRedisProvider(_RedisLeases):
             ProviderError: Redis failed.
         """
         keys, args = self._release_call(lease, last_timestamp_ms)
-        await self._run("release", lambda: self._release_script(keys=keys, args=args))
+        await self._run(
+            "release", lambda: self._connect().release(keys=keys, args=args)
+        )

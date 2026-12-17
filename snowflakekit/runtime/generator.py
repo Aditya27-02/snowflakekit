@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
 import time
 import warnings
@@ -42,6 +43,15 @@ def _on_event_loop() -> bool:
     except RuntimeError:
         return False
     return True
+
+
+# (loop, executor future) of a shared holder.ensure() call; see _aensure.
+_Flight = tuple[asyncio.AbstractEventLoop, "asyncio.Future[Any]"]
+
+
+def _retrieve(future: asyncio.Future[Any]) -> None:
+    if not future.cancelled():
+        future.exception()
 
 
 _LOOP_ACQUIRE_MSG = (
@@ -193,6 +203,9 @@ class SnowflakeGenerator:
         # One-time warnings of the sync slow path on an event loop thread.
         self._warned_loop_acquire = False
         self._warned_loop_sleep = False
+        # (loop, future) of the executor call running holder.ensure() for
+        # async callers; see _aensure. Replaced whole, never mutated.
+        self._ensure_flight: _Flight | None = None
 
         if is_static:
             # Static leases are known now: validate the IDs at construction.
@@ -506,7 +519,24 @@ class SnowflakeGenerator:
         self._clock.sleep(seconds)
 
     async def _aensure(self) -> None:
-        await asyncio.to_thread(self._holder.ensure)
+        """Run ``holder.ensure()`` in the default executor, once per loop.
+
+        While a renew or acquire is slow, every coroutine of the same loop
+        waits for the one call in flight instead of parking its own executor
+        thread on the lease manager's lock. Waiters go through ``shield``, so
+        a cancelled waiter cancels neither the call nor the other waiters,
+        and all of them get its result or exception.
+        """
+        loop = asyncio.get_running_loop()
+        flight = self._ensure_flight
+        if flight is None or flight[0] is not loop or flight[1].done():
+            ctx = contextvars.copy_context()
+            future = loop.run_in_executor(None, ctx.run, self._holder.ensure)
+            # Marks the exception retrieved even if every waiter was cancelled.
+            future.add_done_callback(_retrieve)
+            flight = (loop, future)
+            self._ensure_flight = flight
+        await asyncio.shield(flight[1])
 
     # -- issuing IDs ---------------------------------------------------------
 
@@ -781,6 +811,7 @@ class SnowflakeGenerator:
         before the next ID.
         """
         self._lock = threading.Lock()
+        self._ensure_flight = None
         self._fast = False
         self._forked = True
         if not self._static:

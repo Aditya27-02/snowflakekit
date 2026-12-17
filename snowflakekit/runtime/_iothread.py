@@ -153,12 +153,12 @@ async def _drive(
     coro: Coroutine[Any, Any, Any],
     on_abandon: Callable[[Any], Awaitable[None]] | None,
 ) -> None:
-    task = asyncio.ensure_future(coro)
-    with call.lock:
-        call.task = task
-        if call.abandoned:
-            task.cancel()
     try:
+        task = asyncio.ensure_future(coro)
+        with call.lock:
+            call.task = task
+            if call.abandoned:
+                task.cancel()
         result = await task
     except BaseException as exc:
         with call.lock:
@@ -172,8 +172,12 @@ async def _drive(
         abandoned = call.abandoned
     call.done.set()
     if abandoned and on_abandon is not None:
-        with contextlib.suppress(Exception):  # best effort: the caller is gone
-            await on_abandon(result)
+        await _quietly(on_abandon(result))
+
+
+async def _quietly(coro: Awaitable[None]) -> None:
+    with contextlib.suppress(Exception):  # best effort: the caller is gone
+        await coro
 
 
 def run(
@@ -215,7 +219,10 @@ def run(
     try:
         finished = call.done.wait(timeout)
     except BaseException:
-        _abandon(call, loop)
+        # Interrupted (KeyboardInterrupt): a result that was already there
+        # is handed to on_abandon here, since nobody will return it.
+        if _abandon(call, loop) and call.error is None and on_abandon is not None:
+            asyncio.run_coroutine_threadsafe(_quietly(on_abandon(call.result)), loop)
         raise
     if not finished and not _abandon(call, loop):
         raise ProviderError(f"{what} did not finish within {timeout:g} s")

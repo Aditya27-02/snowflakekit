@@ -40,9 +40,9 @@ import contextlib
 import dataclasses
 import math
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from typing import TYPE_CHECKING, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 from ..errors import (
     ConfigError,
@@ -161,14 +161,32 @@ class _Statements:
 class AsyncPostgresProvider:
     """Leases worker-ID slots as rows of a Postgres table, over asyncpg.
 
-    Each operation opens a connection with ``asyncpg.connect(dsn)`` and
-    closes it. A pool is not accepted: an ``asyncpg`` pool belongs to the
-    event loop that created it, and a generator runs async providers on the
-    library's own I/O loop thread (so a blocked application loop cannot stop
-    lease renewals).
+    Each operation opens a connection with
+    ``asyncpg.connect(dsn, **connect_kwargs)`` (or ``connect()``), runs one
+    short transaction and closes it. A pool is not accepted: an ``asyncpg``
+    pool belongs to the event loop that created it, and a generator runs
+    async providers on the library's own I/O loop thread (so a blocked
+    application loop cannot stop lease renewals).
+
+    PgBouncer: point ``dsn`` at PgBouncer. No client-side pool is needed:
+    each lease operation is one short transaction on its own connection
+    (about one every ``ttl_s / 3`` seconds per generator), and the provider
+    keeps no session state (no ``SET``, advisory locks, ``LISTEN`` or
+    temporary tables; the isolation level is set per transaction). With
+    transaction pooling, pass ``connect_kwargs={"statement_cache_size": 0}``
+    so asyncpg does not reuse named prepared statements.
 
     Args:
-        dsn: libpq connection URL or DSN.
+        dsn: libpq connection URL or DSN. Give exactly one of ``dsn`` and
+            ``connect``.
+        connect: Zero-argument async factory returning an asyncpg
+            connection, for full control (rotating passwords, custom SSL
+            contexts). It is called on the library's I/O loop for each
+            operation, must finish within ``ttl_s / 6`` seconds, and the
+            provider closes the connection afterwards.
+        connect_kwargs: Keyword arguments for ``asyncpg.connect`` with
+            ``dsn``, for example ``statement_cache_size=0``, ``ssl=`` or
+            ``server_settings=``. ``timeout`` defaults to ``ttl_s / 6``.
         pool: Removed; passing it raises ``TypeError``.
         table: Table name (validated; it is interpolated into SQL).
         namespace: Separates independent ID spaces in one table.
@@ -182,14 +200,17 @@ class AsyncPostgresProvider:
     Raises:
         TypeError: ``pool`` was given, or ``dsn`` is a pool.
         MissingExtraError: asyncpg is not installed.
-        ConfigError: No ``dsn``, or an invalid ``dsn``, table name,
-            ``ttl_s``, ``target``, ``namespace`` or ``owner``.
+        ConfigError: Not exactly one of ``dsn`` and ``connect``,
+            ``connect_kwargs`` with ``connect``, or an invalid ``dsn``, table
+            name, ``ttl_s``, ``target``, ``namespace`` or ``owner``.
     """
 
     def __init__(
         self,
         dsn: str | None = None,
         *,
+        connect: Callable[[], Awaitable[AsyncpgConnection]] | None = None,
+        connect_kwargs: Mapping[str, Any] | None = None,
         pool: object = None,
         table: str = "snowflakekit_workers",
         namespace: str = "default",
@@ -203,17 +224,27 @@ class AsyncPostgresProvider:
             raise TypeError(
                 "AsyncPostgresProvider takes a dsn, not a pool: an asyncpg pool "
                 "is bound to the event loop that created it, and lease I/O runs "
-                "on snowflakekit's own loop thread. Pass the dsn, or use "
-                "PostgresProvider with a sync driver"
+                "on snowflakekit's own loop thread. Pass the dsn (with "
+                "connect_kwargs= for driver options such as "
+                "statement_cache_size=0 behind PgBouncer) or connect=, an "
+                "async factory that opens a connection; no client pool is "
+                "needed, each lease call is one short transaction"
             )
         try:
             import asyncpg
         except ImportError as exc:
             raise MissingExtraError("asyncpg", "asyncpg") from exc
-        if dsn is None:
-            raise ConfigError("dsn is required", field="dsn")
-        if not isinstance(dsn, str):
+        if (dsn is None) == (connect is None):
+            raise ConfigError("give exactly one of dsn or connect", field="dsn")
+        if dsn is not None and not isinstance(dsn, str):
             raise ConfigError("dsn must be a str", field="dsn")
+        if connect is not None and not callable(connect):
+            raise ConfigError("connect must be a callable", field="connect")
+        if connect is not None and connect_kwargs is not None:
+            raise ConfigError(
+                "connect_kwargs go with dsn; connect= opens the connection itself",
+                field="connect_kwargs",
+            )
         sql = POSTGRES.statements(table)
         if isinstance(ttl_s, bool) or not (
             isinstance(ttl_s, int | float) and math.isfinite(ttl_s) and ttl_s > 0
@@ -234,8 +265,15 @@ class AsyncPostgresProvider:
             }
         )
         self._connect = cast(
-            "Callable[[str], Awaitable[AsyncpgConnection]]", asyncpg.connect
+            "Callable[..., Awaitable[AsyncpgConnection]]", asyncpg.connect
         )
+        self._connect_factory = connect
+        # A connect that hangs must not outlive the lease operation.
+        self._connect_timeout = float(ttl_s) / 6
+        self.connect_kwargs: dict[str, Any] = {
+            "timeout": self._connect_timeout,
+            **(connect_kwargs or {}),
+        }
         self.dsn = dsn
         self.table = table
         self.namespace = namespace
@@ -449,7 +487,12 @@ class AsyncPostgresProvider:
     async def _on_own_connection(
         self, op: Callable[[AsyncpgConnection], Awaitable[_T]]
     ) -> _T:
-        conn = await self._connect(self.dsn)
+        if self._connect_factory is not None:
+            conn = await asyncio.wait_for(
+                self._connect_factory(), self._connect_timeout
+            )
+        else:
+            conn = await self._connect(self.dsn, **self.connect_kwargs)
         try:
             async with conn.transaction(isolation=_ISOLATION):
                 result = await op(conn)

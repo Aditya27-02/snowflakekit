@@ -13,12 +13,13 @@ Install the core with `pip install snowflakekit`. Add an extra only when needed:
 
 1. **Ask or inspect**: how many processes, pre-fork server or not, sync or async code, database column type, JavaScript consumers.
 2. **Pick a worker-ID source** (the main correctness decision):
-   - one process: nothing, or `worker_ids=0`
+   - one process: `worker_ids=0` (nothing works but warns)
    - several processes, one host: `SlotProvider(directory)`
    - Kubernetes StatefulSet: `K8sOrdinalProvider()`
    - a fleet or autoscaling: a lease provider on a backend already in use (`RedisProvider`, `PostgresProvider`, `MySQLProvider`, `ZooKeeperProvider`, `EtcdProvider`, or async `AsyncRedisProvider`, `AsyncPostgresProvider`)
    - tests: `MemoryRegistry` and `FakeClock` from `snowflakekit.testing`
 3. **Create one generator per process** at startup and share it. Close it at shutdown (`with`, `async with`, `close()` or `aclose()`); for async providers call `await gen.astart()` first.
+   - ORM models (Django, Tortoise, SQLAlchemy): register the generator once at startup with `set_default_generator(gen)` (Django: `AppConfig.ready()`, guarded because it can run twice; FastAPI: lifespan). Fields and `new_id` / `id_factory(name)` look it up on every ID; without it they use worker 0 and warn. Tests: `override_generator(gen)`.
 4. **Generate**: `gen.next_id()`, `gen.next_ids(n)` in sync code; `await gen.anext_id()`, `await gen.anext_ids(n)` in async code.
 5. **Store and expose** the ID: `BIGINT` for 63-bit layouts; send to JavaScript as a string (`SnowflakeIDStr`) or use `presets.js_safe()`.
 6. **Test**: two generators, many IDs, assert unique and increasing.

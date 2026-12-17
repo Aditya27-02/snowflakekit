@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
+import signal
 import threading
+import time
 import warnings
 
 import pytest
@@ -89,7 +92,7 @@ def test_fallback_does_not_warn_with_worker_id():
 def test_latch_after_fallback_use():
     fallback = get_generator()
     real = _gen(4)
-    with pytest.raises(RuntimeError, match="already issued"):
+    with pytest.raises(RuntimeError, match="already handed out"):
         set_default_generator(real)
     set_default_generator(real, replace=True)
     assert get_generator() is real
@@ -203,3 +206,51 @@ def test_registered_while_fallback_waits_for_lock():
     registry._registered["default"] = g
     registry._fallback = None
     assert registry._get_fallback() is g
+
+
+@pytest.mark.posix
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_fork_while_another_thread_holds_the_registry_lock():
+    # The child must not inherit a lock held by a thread that is gone there.
+    from snowflakekit import registry
+
+    held, done = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with registry._lock:
+            held.set()
+            done.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert held.wait(5)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:  # pragma: no cover - runs in the child
+            code = 1
+            try:
+                signal.alarm(10)  # a deadlock kills the child
+                fallback = get_generator()
+                assert fallback.next_id() > 0
+                set_default_generator(_gen(2), replace=True)
+                with override_generator(_gen(3)):
+                    pass
+                code = 0
+            finally:
+                os._exit(code)
+    finally:
+        done.set()
+        holder.join()
+    deadline = time.monotonic() + 30
+    while True:
+        reaped, status = os.waitpid(pid, os.WNOHANG)
+        if reaped:
+            break
+        if time.monotonic() > deadline:  # pragma: no cover - deadlock
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            pytest.fail("child deadlocked on the registry lock")
+        time.sleep(0.01)
+    assert os.waitstatus_to_exitcode(status) == 0

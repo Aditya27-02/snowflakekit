@@ -116,7 +116,7 @@ async def shutdown() -> None:
 Two points matter whichever container you use:
 
 - **A factory, not an instance.** Registering `await generator.anext_id()` as a value would bind one ID forever. The binding must be a callable that runs per resolution.
-- **Async resolution.** `anext_id()` is a coroutine, so resolve with `aget`. If you need a synchronous `container.get(SnowflakeID)`, register `generator.next_id` instead; it takes the same lock and needs no event loop, but may block briefly while waiting for the next time unit when a sequence runs out.
+- **Async resolution.** `anext_id()` is a coroutine, so resolve with `aget`. If you need a synchronous `container.get(SnowflakeID)`, register `generator.next_id` instead (after `await generator.astart()` when the provider is async, so the first lease is not acquired inside a resolution); it takes the same lock and needs no event loop, but may block briefly while waiting for the next time unit when a sequence runs out.
 
 ## Testing
 

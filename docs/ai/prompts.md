@@ -51,7 +51,7 @@ Rules:
 - Use `next_id()` / `next_ids(n)` in sync code and `await anext_id()` / `await anext_ids(n)` in async code. One generator can serve both, from many threads and event loops; they share one lock.
 - Create **one generator per process** (or per worker after fork) and reuse it. Do not create a generator per request or per call.
 - `next_id()` never returns `None` and never repeats an ID. If the sequence is used up in a time unit it waits for the next one. If the clock moves back it follows the clock policy and may raise `ClockMovedBackwardsError`.
-- Do not call the sync methods from an event loop when the generator uses an async provider; they raise `TypeError`. Use the async methods.
+- In async code prefer the async methods. Sync `next_id()` also works there, with any provider, but a first lease acquire or a long sequence wait blocks the event loop (each warns once with a `RuntimeWarning`). Call `await gen.astart()` at startup.
 - `SnowflakeID` is `NewType("SnowflakeID", int)`. Annotate IDs as `SnowflakeID` or `int`. Do not wrap or convert them.
 
 ## Layouts and presets
@@ -88,10 +88,10 @@ Two generators with the same (node, worker) pair can issue the same ID. Pass `wo
 
 | Deployment | Use |
 | --- | --- |
-| One process | `worker_ids=0` or nothing |
+| One process | `worker_ids=0` (nothing works but warns) |
 | Gunicorn/uvicorn workers, one host | `SlotProvider(directory)` (lock files, no server) |
 | Kubernetes StatefulSet | `K8sOrdinalProvider()` |
-| Kubernetes Deployment, autoscaling, many hosts | a lease provider on a backend you already run: `RedisProvider`, `AsyncRedisProvider`, `PostgresProvider`, `AsyncPostgresProvider`, `MySQLProvider`, `ZooKeeperProvider`, `EtcdProvider` |
+| Kubernetes Deployment, autoscaling, many hosts | a lease provider on a backend you already run: `RedisProvider`, `PostgresProvider`, `MySQLProvider`, `ZooKeeperProvider`, `EtcdProvider`; in async code `AsyncRedisProvider` or `AsyncPostgresProvider` with `await gen.astart()` and `anext_id()` |
 | Env var set by your tooling | `EnvProvider()` reads `SNOWFLAKEKIT_WORKER_ID` |
 | Tests | `MemoryRegistry` and `FakeClock` from `snowflakekit.testing` |
 
@@ -163,9 +163,10 @@ with SnowflakeGenerator(worker_ids=1) as gen:
 print(order.model_dump_json())
 ```
 
-- SQLAlchemy: `from snowflakekit.integrations.sqlalchemy import snowflake_mapped_column, snowflake_column`; `id: Mapped[int] = snowflake_mapped_column(gen)`.
+- SQLAlchemy: `from snowflakekit.integrations.sqlalchemy import snowflake_mapped_column, snowflake_column`; `id: Mapped[int] = snowflake_mapped_column()` (or pass a generator or registry name).
 - Django: `from snowflakekit.integrations.django import SnowflakeField`; `id = SnowflakeField(primary_key=True)`.
 - Tortoise ORM: `from snowflakekit.integrations.tortoise import SnowflakeField`.
+- Registry: register once at startup with `set_default_generator(gen)` (Django: `AppConfig.ready()`, guarded because it can run twice; FastAPI: the lifespan). The fields, `new_id` and `id_factory(name)` look it up on every ID. Without it the fields fall back to a generator built from the environment, which uses worker 0 and warns (`InsecureWorkerIdWarning`). In tests use `override_generator(gen)`.
 - Settings from the environment: `SnowflakeConfig.from_env()` reads `SNOWFLAKEKIT_*`; with the `settings` extra, `SnowflakeSettings` and `SnowflakeOptions` are pydantic models.
 - FastAPI: create the generator in the lifespan, `await generator.astart()`, store it on `app.state`, `await generator.aclose()` on shutdown; return `SnowflakeIDStr` in response models.
 

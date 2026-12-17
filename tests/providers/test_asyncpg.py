@@ -100,7 +100,8 @@ class FakeDB:
     def events(self) -> list[str]:
         return [e[0] for e in self.log if e[0] in _EVENTS]
 
-    async def connect(self, dsn: str) -> FakeConn:
+    async def connect(self, dsn: str, **kwargs: object) -> FakeConn:
+        self.connect_kwargs = kwargs
         self.log.append(("connect", dsn))
         if self.connect_error is not None:
             raise self.connect_error
@@ -538,7 +539,7 @@ async def test_cancellation_terminates_the_connection(
             await asyncio.sleep(3600)
             raise AssertionError("not cancelled")
 
-    async def connect(dsn: str) -> FakeConn:
+    async def connect(dsn: str, **kwargs: object) -> FakeConn:
         db.log.append(("connect", dsn))
         return SlowConn(db)
 
@@ -603,7 +604,7 @@ async def test_cancel_during_commit_frees_the_claimed_row(
 ) -> None:
     HangingCommitConn.reached = asyncio.Event()
 
-    async def connect(dsn: str) -> FakeConn:
+    async def connect(dsn: str, **kwargs: object) -> FakeConn:
         return HangingCommitConn(db)
 
     setattr(sys.modules["asyncpg"], "connect", connect)  # noqa: B010
@@ -629,7 +630,7 @@ async def test_cancel_while_closing_after_commit_frees_the_claimed_row(
                 reached.set()
                 await asyncio.sleep(3600)
 
-    async def connect(dsn: str) -> FakeConn:
+    async def connect(dsn: str, **kwargs: object) -> FakeConn:
         db.log.append(("connect", dsn))
         return SlowCloseConn(db)
 
@@ -654,7 +655,7 @@ async def test_cancel_before_any_claim_does_not_touch_rows(
             await asyncio.sleep(3600)
             raise AssertionError("not cancelled")
 
-    async def connect(dsn: str) -> FakeConn:
+    async def connect(dsn: str, **kwargs: object) -> FakeConn:
         return SlowConn(db)
 
     setattr(sys.modules["asyncpg"], "connect", connect)  # noqa: B010
@@ -805,3 +806,74 @@ async def test_integration_generator_anext_id(pg_table: str) -> None:
         ids = [await gen.anext_id() for _ in range(100)]
     assert ids == sorted(ids)
     assert len(set(ids)) == 100
+
+
+# -- connect_kwargs and connect= (PgBouncer, rotating credentials) ----------------
+
+
+async def test_connect_kwargs_reach_asyncpg_connect(
+    db: FakeDB, config: SnowflakeConfig
+) -> None:
+    p = make(db, ttl_s=6.0, connect_kwargs={"statement_cache_size": 0, "ssl": "x"})
+    await p.acquire(config)
+    assert db.connect_kwargs == {"timeout": 1.0, "statement_cache_size": 0, "ssl": "x"}
+    custom = make(db, connect_kwargs={"timeout": 0.5})
+    await custom.acquire(config)
+    assert db.connect_kwargs == {"timeout": 0.5}
+
+
+async def test_default_connect_timeout_is_a_sixth_of_ttl(
+    db: FakeDB, config: SnowflakeConfig
+) -> None:
+    await make(db, ttl_s=3.0).acquire(config)
+    assert db.connect_kwargs == {"timeout": 0.5}
+
+
+async def test_connect_factory_is_used_and_its_connection_closed(
+    db: FakeDB, config: SnowflakeConfig
+) -> None:
+    calls: list[int] = []
+
+    async def connect() -> FakeConn:
+        calls.append(1)
+        return FakeConn(db)
+
+    p = AsyncPostgresProvider(connect=connect, clock=FakeClock())
+    lease = await p.acquire(config)
+    await p.release(lease, 1)
+    assert len(calls) == 4  # create table, select, insert, release
+    assert "connect" not in db.events()  # asyncpg.connect was never called
+    assert db.events().count("close") == 4
+
+
+async def test_hanging_connect_factory_times_out(
+    db: FakeDB, config: SnowflakeConfig
+) -> None:
+    async def hang() -> FakeConn:
+        await asyncio.sleep(60)
+        raise AssertionError("not cancelled")
+
+    p = AsyncPostgresProvider(connect=hang, ttl_s=0.06, create_table=False)
+    with pytest.raises(ProviderError):
+        await p.acquire(config)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "field"),
+    [
+        ({"dsn": "postgresql://x", "connect": lambda: None}, "dsn"),
+        ({"connect": "not callable"}, "connect"),
+        ({"connect": lambda: None, "connect_kwargs": {"ssl": True}}, "connect_kwargs"),
+    ],
+)
+def test_connect_options_rejected(
+    db: FakeDB, kwargs: dict[str, Any], field: str
+) -> None:
+    with pytest.raises(ConfigError) as info:
+        AsyncPostgresProvider(**kwargs)
+    assert info.value.field == field
+
+
+def test_pool_error_points_at_the_alternatives(db: FakeDB) -> None:
+    with pytest.raises(TypeError, match=r"connect_kwargs=.*connect="):
+        AsyncPostgresProvider("postgresql://x", pool=FakePool(db))

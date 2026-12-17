@@ -606,3 +606,54 @@ def test_atexit_releases_an_async_providers_lease(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert marker.read_text().startswith("released ")
+
+
+def test_interrupt_after_the_result_arrived_hands_it_to_on_abandon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    abandoned: list[int] = []
+    done = threading.Event()
+
+    async def quick() -> int:
+        return 5
+
+    async def on_abandon(value: int) -> None:
+        abandoned.append(value)
+        done.set()
+
+    def finished_then_interrupted(
+        event: threading.Event, timeout: float | None = None
+    ) -> bool:
+        deadline = time.monotonic() + 5
+        while not event._snowflake_done.is_set():  # type: ignore[attr-defined]
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+        raise KeyboardInterrupt
+
+    original = _iothread._Call.__init__
+
+    def init(self: _iothread._Call) -> None:
+        original(self)
+        inner = self.done
+
+        class Done(threading.Event):
+            _snowflake_done = inner
+
+            def wait(self, timeout: float | None = None) -> bool:
+                return finished_then_interrupted(self, timeout)
+
+            def set(self) -> None:
+                inner.set()
+
+        self.done = Done()
+
+    monkeypatch.setattr(_iothread._Call, "__init__", init)
+    with pytest.raises(KeyboardInterrupt):
+        run(quick(), 5, on_abandon=on_abandon)
+    assert done.wait(5)
+    assert abandoned == [5]
+
+
+def test_a_non_awaitable_is_reported_not_hung() -> None:
+    with pytest.raises(TypeError):
+        run(object(), 5)  # type: ignore[arg-type]

@@ -17,12 +17,14 @@ Starlette or FastAPI lifespan is not visible in request handlers, and test
 clients run the app in another thread.
 
 Reads are a dict lookup with no lock. Writes take a lock and replace whole
-objects, so reads stay correct on free-threaded Python. Fork needs nothing
-special: a generator has its own fork hook.
+objects, so reads stay correct on free-threaded Python. After ``fork()`` the
+child gets a new lock (another thread may have held the old one at fork
+time); registrations stay, as a generator has its own fork hook.
 """
 
 from __future__ import annotations
 
+import os
 import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -53,25 +55,37 @@ _overrides: tuple[tuple[str, SnowflakeGenerator], ...] = ()
 _fallback: SnowflakeGenerator | None = None
 
 
+def _after_fork_in_child() -> None:
+    # Replaced, never acquired: a thread that held it does not exist here.
+    global _lock
+    _lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # pragma: no branch - POSIX
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
 def set_default_generator(
     gen: SnowflakeGenerator, *, name: str = DEFAULT_NAME, replace: bool = False
 ) -> None:
     """Register ``gen`` under ``name``.
 
     Registering the same open generator again does nothing. A registered
-    generator that is closed counts as not registered, so an app lifespan can
-    run again in the same process.
+    generator that is closed counts as not registered here, so an app lifespan
+    can run again in the same process. :func:`get_generator` still returns a
+    closed registered generator, and ``new_id()`` then raises ``RuntimeError``.
 
     Args:
         gen: The generator to register.
         name: Registry name. ``"default"`` is what fields use without a name.
         replace: Replace a different, still-open generator, and allow the
-            switch after the environment fallback issued IDs.
+            switch after the environment fallback was handed out.
 
     Raises:
         RuntimeError: A different open generator is registered under ``name``,
-            or (for ``"default"``) the environment fallback has already issued
-            IDs. Pass ``replace=True`` to override.
+            or (for ``"default"``) the environment fallback generator was
+            already handed out by :func:`get_generator`. Pass ``replace=True`` to
+            override.
     """
     global _fallback
     with _lock:
@@ -85,9 +99,9 @@ def set_default_generator(
             )
         if name == DEFAULT_NAME and _fallback is not None and not replace:
             raise RuntimeError(
-                "IDs were already issued by the fallback generator (built from "
-                "the environment) before this generator was registered, and they "
-                "carry a different worker ID. Call set_default_generator() at "
+                "the fallback generator (built from the environment) was already "
+                "handed out before this generator was registered, so IDs from it "
+                "may carry a different worker ID. Call set_default_generator() at "
                 "startup, before the first ID is generated, or pass replace=True."
             )
         _registered[name] = gen

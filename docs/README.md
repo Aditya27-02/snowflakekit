@@ -24,7 +24,7 @@ print(gen.next_id())  # e.g. 310931223683792896
 | [Choosing an ID](choosing-an-id.md) | decide between Snowflake, UUIDv7 and ULID |
 | [Worker IDs](worker-ids.md) | give every generator in a fleet its own worker ID |
 | [Clocks, forks and fencing](clock-fork-fencing.md) | understand what protects uniqueness when clocks or processes misbehave |
-| [Integrations](integrations.md) | use IDs with FastAPI, SQLAlchemy, Django, Tortoise ORM and pydantic |
+| [Integrations](integrations.md) | use IDs with FastAPI, SQLAlchemy, Django, Tortoise ORM and pydantic; the default-generator registry (`set_default_generator`, `new_id`) |
 | [Dependency injection](dependency-injection.md) | inject IDs through a DI container |
 | [snowflakekit vs snowflake-id](snowflakekit-vs-snowflake-id.md) | compare it with the `snowflake-id` package and migrate from it |
 | [Migrating from 0.1.x](migration.md) | upgrade an existing project |

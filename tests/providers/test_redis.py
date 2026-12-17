@@ -631,7 +631,7 @@ async def test_async_provider_from_url_has_socket_timeouts() -> None:
     client = provider.client
     assert client is not None
     kwargs = client.connection_pool.connection_kwargs
-    assert kwargs["socket_timeout"] == 2.0
+    assert kwargs["socket_timeout"] == 1.0
     assert kwargs["socket_connect_timeout"] == 1.0
     await client.aclose()
 
@@ -684,10 +684,44 @@ def test_async_provider_makes_a_new_client_per_loop_and_after_fork(
     assert len(made) == 4
 
 
+def test_async_provider_keeps_one_client_per_loop_when_alternating(
+    afactory: Callable[[], redis.asyncio.Redis], fake_clock: FakeClock
+) -> None:
+    import asyncio
+
+    made: list[redis.asyncio.Redis] = []
+
+    def factory() -> redis.asyncio.Redis:
+        made.append(afactory())
+        return made[-1]
+
+    provider = AsyncRedisProvider(client_factory=factory, clock=fake_clock)
+    config = SnowflakeConfig()
+    loops = [asyncio.new_event_loop(), asyncio.new_event_loop()]
+    try:
+        leases = [loops[i].run_until_complete(provider.acquire(config)) for i in (0, 1)]
+        for _ in range(3):  # switching back reuses that loop's client
+            for loop, lease in zip(loops, leases, strict=True):
+                loop.run_until_complete(provider.renew(lease, 1))
+        assert len(made) == 2
+        clients = list(made)
+        for loop, lease in zip(loops, leases, strict=True):
+            loop.run_until_complete(provider.release(lease, 1))
+            loop.run_until_complete(provider.client.aclose())  # type: ignore[union-attr]
+        assert provider.client is clients[1]
+    finally:
+        for loop in loops:
+            loop.close()
+    # A closed loop's client is dropped when a new loop needs one.
+    asyncio.run(provider.acquire(config))
+    assert len(made) == 3
+    assert len(provider._clients) == 1
+
+
 def test_from_url_builds_a_sync_client_with_timeouts() -> None:
     provider = RedisProvider.from_url("redis://localhost:1/0", ttl_s=3.0, owner="o")
     kwargs = provider.client.connection_pool.connection_kwargs
-    assert kwargs["socket_timeout"] == 1.0
+    assert kwargs["socket_timeout"] == 0.5
     assert kwargs["socket_connect_timeout"] == 0.5
     assert provider.owner == "o" and provider.ttl_s == 3.0
     custom = RedisProvider.from_url(

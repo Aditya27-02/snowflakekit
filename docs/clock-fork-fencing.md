@@ -20,9 +20,11 @@ time ->   0            10           20     24         30
 
 For `ttl_s=30`:
 
-- **Heartbeat, every `ttl / 3` (10 s).** A daemon thread (sync provider) or an asyncio task (async provider) renews the lease. It holds only a weak reference to the manager, so a generator you forget to close does not stay alive for it.
+- **Heartbeat, every `ttl / 3` (10 s).** A daemon thread renews the lease. It holds only a weak reference to the manager, so a generator you forget to close does not stay alive for it. For an async provider the renewal runs on the library's own I/O thread with its own event loop, never on your application's loop, so a blocked event loop does not stop renewal.
 - **Fence, `ttl / 5` before the deadline (24 s).** From this moment the generator stops issuing IDs, even if every renewal has been failing. The next call tries a renewal itself; if that fails it raises `LeaseExpiredError`. The margin is at least one time unit plus, under the `logical` policy, `max_backwards_ms`, because the last ID before the fence can carry a timestamp up to that far past it.
 - **Backend deadline (30 s).** Only now can another process take the slot. By then this one has been silent for 6 s.
+
+The fence is measured locally and needs nothing to run: if the whole process freezes (`SIGSTOP`, a paused VM, a debugger) or a C extension holds the GIL past the fence, nothing renews the lease and the generator refuses IDs when it resumes. That is the intended behaviour; it is what keeps two holders of one slot apart.
 
 A failed renewal keeps the old lease until the fence. A `LeaseLostError` (the backend says the slot belongs to someone else) drops the lease at once, and the next call acquires a new slot, with a new worker ID. IDs keep increasing across the switch: the generator moves to a later time unit before the first ID under the new slot.
 
@@ -136,10 +138,10 @@ Set `clock="monotonic"` to derive wall time from a monotonic clock anchored at s
 | Int, tuple, callable | `ForkedGeneratorError` on the next call. |
 | `EnvProvider`, `K8sOrdinalProvider`, `PrivateIPProvider`, `HostnameHashProvider` | `ForkedGeneratorError`. The child's environment, hostname, pod ordinal and IP address are the parent's, so re-reading them would return the same ID. |
 | `CompositeProvider` of only static parts | `ForkedGeneratorError`. |
-| Lease provider (`SlotProvider`, SQL, Redis, ZooKeeper, etcd, `AsyncPostgresProvider`) | The child drops the parent's lease **without releasing it** (the parent still owns it), resets its lock and acquires a new lease on its next call. It gets a different worker ID. |
+| Lease provider (`SlotProvider`, SQL, Redis, ZooKeeper, etcd, `AsyncRedisProvider`, `AsyncPostgresProvider`) | The child drops the parent's lease **without releasing it** (the parent still owns it), resets its lock and acquires a new lease on its next call. It gets a different worker ID. |
 | `CompositeProvider` with at least one lease part | Re-acquires, like a lease provider. |
 
-The generator's lock is replaced in the child, not acquired, because the thread that held it at fork time does not exist there. The heartbeat thread does not exist in the child either; the child starts its own after re-acquiring.
+The generator's lock is replaced in the child, not acquired, because the thread that held it at fork time does not exist there. The heartbeat thread does not exist in the child either; the child starts its own after re-acquiring. The same holds for the I/O thread of async providers: the child forgets the parent's thread and event loop and starts new ones on first use, and an async provider drops (without closing) a client it made in the parent.
 
 Under `spawn` and `forkserver` (the default on macOS and Windows) the child does not inherit the generator at all; it builds its own.
 
