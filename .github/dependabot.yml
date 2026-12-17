@@ -11,3 +11,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Django 6 needs Python >=3.12; we support 3.11, so the lock can't resolve it.
+      - dependency-name: django
+        versions: [">=6"]
