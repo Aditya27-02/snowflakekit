@@ -1,8 +1,16 @@
-"""Run every fenced ``python`` block in README.md and docs/*.md."""
+"""Run every fenced ``python`` block in README.md and docs/*.md.
+
+Markers go after ``python`` in the fence info string:
+
+* ``no-run``: the block is never executed.
+* ``posix``: the block needs a POSIX OS (``SlotProvider``, ``fcntl``,
+  ``os.fork``); it is skipped where ``os.name != "posix"``.
+"""
 
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -42,6 +50,7 @@ class Block:
     path: Path
     line: int
     code: str
+    posix_only: bool = False
 
     @property
     def id(self) -> str:
@@ -56,7 +65,7 @@ def _blocks(path: Path) -> list[Block]:
         if info[:1] != ["python"] or "no-run" in info[1:]:
             continue
         line = text.count("\n", 0, match.start("body")) + 1
-        found.append(Block(path, line, match.group("body")))
+        found.append(Block(path, line, match.group("body"), "posix" in info[1:]))
     return found
 
 
@@ -70,6 +79,8 @@ BLOCKS = _collect()
 
 @pytest.mark.parametrize("block", BLOCKS, ids=[b.id for b in BLOCKS])
 def test_python_block_runs(block: Block, tmp_path: Path) -> None:
+    if block.posix_only and os.name != "posix":
+        pytest.skip("needs a POSIX OS")
     result = subprocess.run(
         [
             sys.executable,

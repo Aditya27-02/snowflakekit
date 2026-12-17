@@ -108,12 +108,19 @@ def test_providers_package_lazy_exports() -> None:
         _ = providers.nope
 
 
+@pytest.mark.parametrize(
+    "module",
+    ["snowflakekit.integrations.pydantic", "snowflakekit.integrations.sqlalchemy"],
+)
+def test_integration_modules_import(module: str) -> None:
+    pytest.importorskip(module.rsplit(".", 1)[1])
+    importlib.import_module(module)
+
+
 def test_other_modules_import() -> None:
     for name in (
         "snowflakekit.cli",
         "snowflakekit.integrations",
-        "snowflakekit.integrations.pydantic",
-        "snowflakekit.integrations.sqlalchemy",
         "snowflakekit.core.sources",
         "snowflakekit.runtime.sequencer",
         "snowflakekit.runtime.fork",

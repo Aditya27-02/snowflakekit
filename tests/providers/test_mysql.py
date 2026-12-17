@@ -8,6 +8,7 @@ Integration tests (``-m integration``) run against
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import sys
@@ -251,7 +252,13 @@ def test_values_are_never_in_sql_text() -> None:
         assert "98765432" not in call.sql
 
 
+needs_pymysql = pytest.mark.skipif(
+    importlib.util.find_spec("pymysql") is None, reason="needs PyMySQL"
+)
+
+
 @pytest.mark.parametrize("field", ["namespace", "owner"])
+@needs_pymysql
 def test_text_longer_than_the_column_is_rejected(field: str) -> None:
     # INSERT IGNORE would silently truncate it to 255 characters, so renew
     # would never match the stored owner.
@@ -283,6 +290,7 @@ def test_driver_error_rolls_back_and_raises_provider_error() -> None:
 # -- MySQLProvider -------------------------------------------------------------
 
 
+@needs_pymysql
 def test_mysql_provider_connects_with_found_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -354,6 +362,7 @@ def _mysql(**kw: Any) -> SqlLeaseProvider:
     )
 
 
+@needs_pymysql
 def test_mysql_timeout_defaults_scale_with_ttl(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -364,6 +373,7 @@ def test_mysql_timeout_defaults_scale_with_ttl(
     assert seen[0]["write_timeout"] == 20
 
 
+@needs_pymysql
 def test_mysql_explicit_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     seen = _capture_connect(monkeypatch)
     _mysql(connect_timeout=1, read_timeout=2.5, write_timeout=3).acquire(
@@ -374,6 +384,7 @@ def test_mysql_explicit_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     assert seen[0]["write_timeout"] == 3
 
 
+@needs_pymysql
 def test_mysql_ssl_and_connect_kwargs_pass_through(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -393,17 +404,20 @@ def test_mysql_ssl_and_connect_kwargs_pass_through(
     assert flag & CLIENT.MULTI_STATEMENTS
 
 
+@needs_pymysql
 def test_mysql_no_ssl_kwarg_unless_given(monkeypatch: pytest.MonkeyPatch) -> None:
     seen = _capture_connect(monkeypatch)
     _mysql().acquire(SnowflakeConfig())
     assert "ssl" not in seen[0]
 
 
+@needs_pymysql
 def test_mysql_autocommit_cannot_be_overridden() -> None:
     with pytest.raises(ConfigError, match="autocommit"):
         _mysql(autocommit=True)
 
 
+@needs_pymysql
 def test_mysql_provider_connect_failure_is_provider_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

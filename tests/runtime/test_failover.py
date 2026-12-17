@@ -9,6 +9,7 @@ under test: two generators never issue IDs with the same
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from unittest import mock
@@ -329,9 +330,12 @@ def test_worker_switch_is_atomic_under_threads(fake_clock: FakeClock) -> None:
     def work(out: list[int]) -> None:
         try:
             started.wait(5)
+            # A generous wall-clock deadline, not an ID count: on a slow or
+            # busy runner the main thread can be starved of the GIL for a while.
+            deadline = time.monotonic() + 60
             while not switched.is_set() or len(out) < 2_000:
                 out.append(gen.next_id())
-                if len(out) > 50_000:
+                if time.monotonic() > deadline:
                     raise AssertionError("switch never happened")
         except BaseException as exc:
             errors.append(exc)
@@ -341,7 +345,7 @@ def test_worker_switch_is_atomic_under_threads(fake_clock: FakeClock) -> None:
         t.start()
     started.wait(5)
     while sum(map(len, per_thread)) < 4_000 and not errors:
-        pass
+        time.sleep(0.001)  # yield the GIL to the issuing threads
     # Another process takes slot 0 after an early expiry; A's next renew
     # finds out, drops the lease, and the threads re-acquire slot 1.
     registry.expire(first)

@@ -306,6 +306,7 @@ def test_renew_transient_error_keeps_both_parts() -> None:
     assert reg.holder(0, target="node") is not None
 
 
+@pytest.mark.posix
 def test_repeated_node_loss_does_not_leak_worker_slots(tmp_path: Path) -> None:
     clock = FakeClock()
     reg = MemoryRegistry(clock)

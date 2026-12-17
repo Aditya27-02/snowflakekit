@@ -118,7 +118,7 @@ Pass `worker_ids=` to `SnowflakeGenerator`. It takes an int, a `(node, worker)` 
 
 Lease providers need the generator to be closed (or used as a context manager) so the slot is released and the last timestamp is saved:
 
-```python
+```python posix
 import tempfile
 
 from snowflakekit import SnowflakeGenerator

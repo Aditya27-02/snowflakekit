@@ -10,8 +10,12 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 
-import fakeredis
 import pytest
+
+pytest.importorskip("fakeredis")
+pytest.importorskip("redis")
+
+import fakeredis
 import redis
 import redis.asyncio
 

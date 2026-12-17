@@ -146,7 +146,7 @@ Every provider raises `NoWorkerIdAvailableError` when all slots are taken and `P
 
 Claims the first free lock file `<dir>/<namespace>-<n>.lock` with `fcntl.flock`. The kernel frees the lock when the process exits or dies, even under `SIGKILL`. The lease still has a local TTL (`ttl_s=`, 30 s by default) so the heartbeat checks the lock file every 10 s; see [clock, fork and fencing](clock-fork-fencing.md). POSIX only (it raises `ProviderError` on Windows). The default directory is `$XDG_RUNTIME_DIR/snowflakekit`, else a private directory under the temp directory.
 
-```python
+```python posix
 import tempfile
 
 from snowflakekit import SnowflakeConfig, SnowflakeGenerator
@@ -338,7 +338,7 @@ The lease backend is the source of truth for who owns which worker ID. Anyone wh
 
 The usual pairing is a Kubernetes StatefulSet for the node and a per-pod slot for gunicorn workers:
 
-```python
+```python posix
 import tempfile
 
 from snowflakekit import SnowflakeConfig, SnowflakeGenerator
