@@ -21,3 +21,6 @@ threads, and `anext_id` in one event loop. The snowflakekit rows use a static
 worker ID, so no provider I/O is measured. Read the notes in
 [docs/benchmarks.md](../docs/benchmarks.md) before comparing rows: the other
 generators have different output sizes and guarantees.
+
+See [the mypyc experiment](mypyc.md) for native-wheel measurements, compatibility
+checks, and the reason to keep the default wheel pure Python.
