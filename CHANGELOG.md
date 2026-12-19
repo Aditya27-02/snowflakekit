@@ -9,6 +9,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 ### Added
 
 - A command-line guide for generating, inspecting, and encoding IDs, with JSON examples.
+- A guide to storing Snowflake IDs in databases: column types, reading the timestamp in SQL, and indexes.
 
 ## [1.0.0] - 2026-12-17
 
