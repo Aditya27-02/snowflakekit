@@ -100,6 +100,8 @@ print(gen.parse(gen.next_id()))
 
 Decoding an ID needs the layout it was made with. The ID does not record it.
 
+For inclusive ID bounds in Django and SQLAlchemy, see [Querying by time](docs/layouts.md#querying-by-time).
+
 ## Worker IDs
 
 Pass `worker_ids=` to `SnowflakeGenerator`. It takes an int, a `(node, worker)` tuple, a callable, or a provider.
@@ -176,31 +178,6 @@ from snowflakekit import SnowflakeConfig
 config = SnowflakeConfig.from_env(environ={"SNOWFLAKEKIT_WORKER_ID": "3"})
 print(config.worker_id)
 ```
-
-## Querying by time
-
-Use the same layout and epoch that issued the IDs. `id_range` returns inclusive
-bounds across all nodes, workers and sequences. Pass Unix milliseconds or
-timezone-aware datetimes. For example, to select one UTC day with the default
-millisecond layout:
-
-```python
-from datetime import UTC, datetime, timedelta
-from snowflakekit import SnowflakeConfig
-
-config = SnowflakeConfig()
-start = datetime(2026, 1, 1, tzinfo=UTC)
-end = start + timedelta(days=1) - timedelta(milliseconds=1)
-lo, hi = config.id_range(start, end)
-```
-
-In SQLAlchemy, use `select(Event).where(Event.id.between(lo, hi))`.
-In Django, use `Event.objects.filter(pk__range=(lo, hi))`.
-For a single bound use `config.min_id_at(start)` or `config.max_id_at(end)`.
-
-Both endpoints include the entire time unit that contains them. For example,
-with 10 ms units, offsets 13 through 27 ms from the epoch include IDs from
-offsets 10 through 29 ms. The ID cannot distinguish instants within a unit.
 
 ## Encodings
 
