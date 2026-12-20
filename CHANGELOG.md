@@ -8,8 +8,6 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- A mypyc benchmark and compatibility report for the generator and sequencer.
-
 - A command-line guide for generating, inspecting, and encoding IDs, with JSON examples.
 
 ## [1.0.0] - 2026-12-17

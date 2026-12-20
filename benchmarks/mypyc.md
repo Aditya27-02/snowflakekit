@@ -21,8 +21,9 @@ API with a static worker ID and the system clock. There is no provider I/O.
 | 18-bit sequence | `next_id()` | 382 | 112 |
 | 18-bit sequence | `next_ids(1000)` | 10.4 | 9.4 |
 
-At 4,096 IDs per millisecond the default sequence has a throughput floor of
-244 ns/ID. The wider layout moves this limit; it isn't a like-for-like change
+The compiled default single call hits the 4,096-IDs-per-millisecond sequence
+limit (about 244 ns/ID); the 18-bit row shows the single-call speedup before
+that limit takes effect: 382 to 112 ns/ID. The wider layout moves this limit; it isn't a like-for-like change
 to the number of available worker IDs. Compare wheel columns within each row.
 
 A clean build with build dependencies already installed took 0.24 s and
