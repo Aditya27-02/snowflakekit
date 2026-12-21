@@ -295,6 +295,7 @@ The layout options (`--preset`, `--epoch-ms`, `--time-bits`, ...) are shared by 
 - [Documentation index](docs/README.md)
 - [Command-line guide](docs/cli.md)
 - [Layouts and presets](docs/layouts.md)
+- [Deploying on Kubernetes](docs/kubernetes.md)
 - [Encodings](docs/encodings.md)
 - [Choosing an ID: Snowflake, UUIDv7, ULID](docs/choosing-an-id.md)
 - [Worker IDs and providers](docs/worker-ids.md)

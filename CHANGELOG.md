@@ -9,6 +9,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 ### Added
 
 - A command-line guide for generating, inspecting, and encoding IDs, with JSON examples.
+- A Kubernetes deployment guide: Redis leases for a Deployment, `K8sOrdinalProvider` for a StatefulSet.
 
 ## [1.0.0] - 2026-12-17
 
