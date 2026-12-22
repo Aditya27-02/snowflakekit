@@ -22,6 +22,7 @@ print(gen.next_id())  # e.g. 310931223683792896
 | [Command-line guide](cli.md) | generate, inspect, and encode IDs from a shell |
 | [Layouts and presets](layouts.md) | pick a bit layout, see how long it lasts, or define your own |
 | [Storing IDs in databases](storing-ids.md) | pick a column type, read the timestamp in SQL, and index IDs |
+| [Deploying on Kubernetes](kubernetes.md) | run several replicas with Redis leases, or a StatefulSet with ordinals |
 | [Encodings](encodings.md) | turn IDs into short strings (base62, base58, base36, base32, hex) and back |
 | [Choosing an ID](choosing-an-id.md) | decide between Snowflake, UUIDv7 and ULID |
 | [Worker IDs](worker-ids.md) | give every generator in a fleet its own worker ID |

@@ -44,6 +44,7 @@ export default defineConfig({
           label: 'Guides',
           items: [
             { label: 'Layouts and presets', link: '/docs/layouts/' },
+            { label: 'Deploying on Kubernetes', link: '/docs/kubernetes/' },
             { label: 'Encodings', link: '/docs/encodings/' },
             { label: 'Storing IDs in databases', link: '/docs/storing-ids/' },
             { label: 'Worker IDs', link: '/docs/worker-ids/' },
