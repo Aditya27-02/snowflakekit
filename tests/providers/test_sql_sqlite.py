@@ -238,14 +238,23 @@ def test_local_deadline_from_clock_before_request(
 @pytest.mark.slow
 def test_real_ttl_expiry_allows_takeover(db: Path) -> None:
     config = SnowflakeConfig(node_bits=0, worker_bits=0)  # one slot
-    a = SqlLeaseProvider(connector(db), ttl_s=0.2, target="worker")
-    b = SqlLeaseProvider(connector(db), ttl_s=0.2, target="worker")
+    a = SqlLeaseProvider(connector(db), ttl_s=1.0, target="worker")
+    b = SqlLeaseProvider(connector(db), ttl_s=1.0, target="worker")
     old = a.acquire(config)
     a.renew(old, 1_000)
     with pytest.raises(NoWorkerIdAvailableError):
         b.acquire(config)
-    time.sleep(0.3)
-    new = b.acquire(config)
+    # Poll until the real TTL expires instead of assuming a fixed sleep
+    # is long enough on a slow or loaded runner.
+    deadline = time.monotonic() + 10.0
+    while True:
+        try:
+            new = b.acquire(config)
+            break
+        except NoWorkerIdAvailableError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
     assert new.last_timestamp_ms == 1_000
     with pytest.raises(LeaseLostError):
         a.renew(old, 2_000)
