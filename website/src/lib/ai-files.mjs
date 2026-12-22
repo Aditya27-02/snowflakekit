@@ -14,6 +14,7 @@ const PAGES = [
   ['layouts', null, 'docs/layouts/'],
   ['kubernetes', null, 'docs/kubernetes/'],
   ['encodings', null, 'docs/encodings/'],
+  ['storing-ids', null, 'docs/storing-ids/'],
   ['worker-ids', null, 'docs/worker-ids/'],
   ['clock-fork-fencing', null, 'docs/clock-fork-fencing/'],
   ['integrations', null, 'docs/integrations/'],

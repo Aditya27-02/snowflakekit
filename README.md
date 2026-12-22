@@ -297,6 +297,7 @@ The layout options (`--preset`, `--epoch-ms`, `--time-bits`, ...) are shared by 
 - [Layouts and presets](docs/layouts.md)
 - [Deploying on Kubernetes](docs/kubernetes.md)
 - [Encodings](docs/encodings.md)
+- [Storing IDs in databases](docs/storing-ids.md)
 - [Choosing an ID: Snowflake, UUIDv7, ULID](docs/choosing-an-id.md)
 - [Worker IDs and providers](docs/worker-ids.md)
 - [Clocks, forks and fencing](docs/clock-fork-fencing.md)
