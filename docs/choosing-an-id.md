@@ -31,7 +31,8 @@ to help you decide before you adopt the library.
 - **Roughly time-ordered inserts.** New rows land at the end of a B-tree index, as with an
   auto-increment key.
 - **Decodable.** Creation time, node and worker are in the ID, so you can debug or shard
-  with them.
+  with them. [Sharding by ID](sharding.md) shows how to route reads and writes to the right
+  database from the node bits.
 - **Throughput.** One generator issues up to 4,096 IDs per millisecond on the default layout,
   with no network call.
 

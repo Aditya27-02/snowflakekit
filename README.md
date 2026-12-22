@@ -302,6 +302,7 @@ The layout options (`--preset`, `--epoch-ms`, `--time-bits`, ...) are shared by 
 - [Storing IDs in databases](docs/storing-ids.md)
 - [Choosing an ID: Snowflake, UUIDv7, ULID](docs/choosing-an-id.md)
 - [Worker IDs and providers](docs/worker-ids.md)
+- [Sharding by ID](docs/sharding.md)
 - [Clocks, forks and fencing](docs/clock-fork-fencing.md)
 - [Framework integrations: FastAPI, SQLAlchemy, Django, Tortoise, pydantic-settings](docs/integrations.md)
 - [Dependency injection and `SnowflakeID`](docs/dependency-injection.md)
