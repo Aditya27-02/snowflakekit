@@ -501,7 +501,7 @@ def get_preset(name: str, **overrides: int | str) -> SnowflakeConfig:
     """Build the config of a named preset.
 
     Args:
-        name: One of :data:`PRESETS` (case-insensitive).
+        name: ``"default"`` or a name in :data:`PRESETS` (case-insensitive).
         **overrides: Keyword arguments passed to the preset function.
 
     Returns:
@@ -511,10 +511,12 @@ def get_preset(name: str, **overrides: int | str) -> SnowflakeConfig:
         ConfigError: ``name`` is not a preset (``field="preset"``).
     """
     key = name.strip().lower()
+    if key == "default":
+        return SnowflakeConfig(**overrides)  # type: ignore[arg-type]
     for preset_name, factory in PRESETS.items():
         if preset_name == key:
             return factory(**overrides)
-    valid = ", ".join(PRESETS)
+    valid = ", ".join(("default", *PRESETS))
     raise ConfigError(
         f"Unknown preset {name!r}; valid presets: {valid}", field="preset"
     )

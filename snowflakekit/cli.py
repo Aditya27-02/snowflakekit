@@ -149,9 +149,6 @@ def _add_slot_backend_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--namespace", default="default")
 
 
-_DEFAULT_PRESET = "default"
-
-
 def _has_layout(args: argparse.Namespace) -> bool:
     if args.preset is not None or args.from_env is not None:
         return True
@@ -171,8 +168,6 @@ def _config_from_args(args: argparse.Namespace) -> SnowflakeConfig:
             raise _UsageError("pass only one of --from-env or --preset")
         config = SnowflakeConfig.from_env(args.from_env)
         return dataclasses.replace(config, **overrides) if overrides else config  # type: ignore[arg-type]
-    if args.preset is not None and args.preset.strip().lower() == _DEFAULT_PRESET:
-        return SnowflakeConfig(**overrides)  # type: ignore[arg-type]
     if args.preset is not None:
         extra = {"epoch_ms": args.epoch_ms} if args.epoch_ms is not None else {}
         try:
