@@ -14,6 +14,10 @@ updates:
     # We are a library: keep the lower bounds in pyproject.toml at the oldest
     # release that works and only refresh uv.lock, so CI still tests new releases.
     versioning-strategy: lockfile-only
+    # One pull request a week for all uv.lock updates instead of one per package.
+    groups:
+      uv:
+        patterns: ["*"]
     ignore:
       # Django 6 needs Python >=3.12; we support 3.11, so the lock can't resolve it.
       - dependency-name: django
