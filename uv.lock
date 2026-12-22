@@ -1778,7 +1778,7 @@ provides-extras = ["settings", "pydantic", "redis", "postgres", "asyncpg", "mysq
 [package.metadata.requires-dev]
 bench = [{ name = "pytest-codspeed", specifier = "==5.1.0" }]
 dev = [
-    { name = "fakeredis", extras = ["lua"], specifier = ">=2.26" },
+    { name = "fakeredis", extras = ["lua"], specifier = ">=2.41.0" },
     { name = "fastapi", specifier = ">=0.168.1" },
     { name = "httpx2", specifier = ">=2.18.1" },
     { name = "hypothesis", specifier = ">=6.100" },
