@@ -48,6 +48,7 @@ export default defineConfig({
             { label: 'Encodings', link: '/docs/encodings/' },
             { label: 'Storing IDs in databases', link: '/docs/storing-ids/' },
             { label: 'Worker IDs', link: '/docs/worker-ids/' },
+            { label: 'Sharding by ID', link: '/docs/sharding/' },
             { label: 'Clock, fork and fencing', link: '/docs/clock-fork-fencing/' },
             { label: 'Integrations', link: '/docs/integrations/' },
             { label: 'Dependency injection', link: '/docs/dependency-injection/' },

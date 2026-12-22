@@ -26,6 +26,7 @@ print(gen.next_id())  # e.g. 310931223683792896
 | [Encodings](encodings.md) | turn IDs into short strings (base62, base58, base36, base32, hex) and back |
 | [Choosing an ID](choosing-an-id.md) | decide between Snowflake, UUIDv7 and ULID |
 | [Worker IDs](worker-ids.md) | give every generator in a fleet its own worker ID |
+| [Sharding by ID](sharding.md) | route reads and writes to the right database from the node bits of an ID |
 | [Clocks, forks and fencing](clock-fork-fencing.md) | understand what protects uniqueness when clocks or processes misbehave |
 | [Integrations](integrations.md) | use IDs with FastAPI, SQLAlchemy, Django, Tortoise ORM and pydantic; the default-generator registry (`set_default_generator`, `new_id`) |
 | [Dependency injection](dependency-injection.md) | inject IDs through a DI container |
