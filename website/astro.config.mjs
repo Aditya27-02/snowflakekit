@@ -47,6 +47,7 @@ export default defineConfig({
             { label: 'Deploying on Kubernetes', link: '/docs/kubernetes/' },
             { label: 'Encodings', link: '/docs/encodings/' },
             { label: 'Storing IDs in databases', link: '/docs/storing-ids/' },
+            { label: 'Querying by time', link: '/docs/querying-by-time/' },
             { label: 'Worker IDs', link: '/docs/worker-ids/' },
             { label: 'Sharding by ID', link: '/docs/sharding/' },
             { label: 'Clock, fork and fencing', link: '/docs/clock-fork-fencing/' },
