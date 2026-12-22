@@ -218,3 +218,28 @@ of the time unit.
 
 Store the layout name and `epoch_ms` with the data (or in one shared config module), and
 never change either after IDs exist.
+
+## Querying by time
+
+Use the same layout and epoch that issued the IDs. `id_range` returns inclusive
+bounds across all nodes, workers and sequences. Pass Unix milliseconds or
+timezone-aware datetimes. For example, to select one UTC day with the default
+millisecond layout:
+
+```python
+from datetime import UTC, datetime, timedelta
+from snowflakekit import SnowflakeConfig
+
+config = SnowflakeConfig()
+start = datetime(2026, 1, 1, tzinfo=UTC)
+end = start + timedelta(days=1) - timedelta(milliseconds=1)
+lo, hi = config.id_range(start, end)
+```
+
+In SQLAlchemy, use `select(Event).where(Event.id.between(lo, hi))`.
+In Django, use `Event.objects.filter(pk__range=(lo, hi))`.
+For a single bound use `config.min_id_at(start)` or `config.max_id_at(end)`.
+
+Both endpoints include the entire time unit that contains them. For example,
+with 10 ms units, offsets 13 through 27 ms from the epoch include IDs from
+offsets 10 through 29 ms. The ID cannot distinguish instants within a unit.

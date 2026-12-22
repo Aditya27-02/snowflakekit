@@ -8,6 +8,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `SnowflakeConfig.min_id_at()`, `max_id_at()` and `id_range()` for inclusive time queries.
 - A command-line guide for generating, inspecting, and encoding IDs, with JSON examples.
 - A guide to storing Snowflake IDs in databases: column types, reading the timestamp in SQL, and indexes.
 - A Kubernetes deployment guide: Redis leases for a Deployment, `K8sOrdinalProvider` for a StatefulSet.

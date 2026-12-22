@@ -100,6 +100,8 @@ print(gen.parse(gen.next_id()))
 
 Decoding an ID needs the layout it was made with. The ID does not record it.
 
+For inclusive ID bounds in Django and SQLAlchemy, see [Querying by time](docs/layouts.md#querying-by-time).
+
 ## Worker IDs
 
 Pass `worker_ids=` to `SnowflakeGenerator`. It takes an int, a `(node, worker)` tuple, a callable, or a provider.

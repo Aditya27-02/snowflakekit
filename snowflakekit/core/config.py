@@ -6,7 +6,7 @@ import time
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal, get_args
 
 from ..errors import ConfigError, SnowflakeLayoutWarning
@@ -44,6 +44,18 @@ SONYFLAKE_V1_EPOCH_MS: Final[int] = 1409529600000
 # Epoch that decodes public Instagram IDs (2011-08-24 21:07:01.721 UTC).
 INSTAGRAM_EPOCH_MS: Final[int] = 1314220021721
 MASTODON_EPOCH_MS: Final[int] = 0
+
+
+def _unix_us(ts: datetime | int) -> int:
+    """Keep sub-millisecond precision until the range order is checked."""
+    if isinstance(ts, int) and not isinstance(ts, bool):
+        return ts * 1000
+    if not isinstance(ts, datetime) or ts.utcoffset() is None:
+        raise ConfigError(
+            "expected Unix milliseconds or a timezone-aware datetime",
+            field="timestamp_ms",
+        )
+    return (ts - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
 
 
 class _DefaultId(int):
@@ -317,6 +329,34 @@ class SnowflakeConfig:
             worker_id=worker_id,
             sequence=sequence,
         )
+
+    def min_id_at(self, ts: datetime | int) -> int:
+        """Return the first ID in the unit containing a Unix ms or aware datetime."""
+        return self.compose(timestamp_ms=_unix_us(ts) // 1000)
+
+    def max_id_at(self, ts: datetime | int) -> int:
+        """Return the last ID in the unit containing a Unix ms or aware datetime."""
+        return self.compose(
+            timestamp_ms=_unix_us(ts) // 1000,
+            node_id=self.max_node_id,
+            worker_id=self.max_worker_id,
+            sequence=self.layout.max_value("sequence"),
+        )
+
+    def id_range(self, start: datetime | int, end: datetime | int) -> tuple[int, int]:
+        """Return inclusive ID bounds across all nodes and workers.
+
+        Accept Unix milliseconds or timezone-aware datetimes. Both endpoint
+        units are included in full, even for a layout coarser than 1 ms.
+
+        Raises:
+            ConfigError: An endpoint is invalid, outside the layout's lifetime,
+                or the end precedes the start.
+        """
+        start_us, end_us = _unix_us(start), _unix_us(end)
+        if end_us < start_us:
+            raise ConfigError("end must not precede start", field="end")
+        return self.min_id_at(start_us // 1000), self.max_id_at(end_us // 1000)
 
     @classmethod
     def from_layout(
