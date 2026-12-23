@@ -58,6 +58,7 @@ dev = [
     "httpx2>=2.18.1",
 ]
 bench = [
+    "djangorestframework>=3.15",
     "pytest-codspeed==5.1.0",
 ]
 

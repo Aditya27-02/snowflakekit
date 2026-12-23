@@ -1759,6 +1759,7 @@ zookeeper = [
 
 [package.dev-dependencies]
 bench = [
+    { name = "djangorestframework" },
     { name = "pytest-codspeed" },
 ]
 dev = [
@@ -1794,7 +1795,10 @@ requires-dist = [
 provides-extras = ["settings", "pydantic", "redis", "postgres", "asyncpg", "mysql", "zookeeper", "etcd", "sqlalchemy", "django", "drf", "tortoise", "all"]
 
 [package.metadata.requires-dev]
-bench = [{ name = "pytest-codspeed", specifier = "==5.1.0" }]
+bench = [
+    { name = "djangorestframework", specifier = ">=3.15" },
+    { name = "pytest-codspeed", specifier = "==5.1.0" },
+]
 dev = [
     { name = "fakeredis", extras = ["lua"], specifier = ">=2.41.0" },
     { name = "fastapi", specifier = ">=0.168.1" },

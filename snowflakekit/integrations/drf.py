@@ -14,6 +14,8 @@ except ImportError as exc:  # pragma: no cover
 
 __all__ = ["SnowflakeIDField"]
 
+_DEFAULT_BITS = SnowflakeConfig().total_bits
+
 
 class SnowflakeIDField(serializers.Field):  # type: ignore[misc]
     """Read a Snowflake ID as an int and write it as a decimal string.
@@ -30,7 +32,7 @@ class SnowflakeIDField(serializers.Field):  # type: ignore[misc]
 
     def __init__(self, *, config: SnowflakeConfig | None = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._bits = (config or SnowflakeConfig()).total_bits
+        self._bits = _DEFAULT_BITS if config is None else config.total_bits
         self._max_digits = len(str((1 << self._bits) - 1))
 
     def to_representation(self, value: int) -> str:

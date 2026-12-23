@@ -92,3 +92,14 @@ def test_next_id_leased(benchmark: Any) -> None:
         benchmark(gen.next_id)
     finally:
         gen.close()
+
+
+def test_drf_field_validation(benchmark: Any) -> None:
+    """Construct and validate a field as DRF does for a fresh serializer."""
+    pytest.importorskip("rest_framework")
+    from snowflakekit.integrations.drf import SnowflakeIDField
+
+    def run() -> int:
+        return SnowflakeIDField().to_internal_value("9007199254740993")
+
+    benchmark(run)
