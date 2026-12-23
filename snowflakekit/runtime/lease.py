@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import logging
 import os
 import threading
 import warnings
@@ -34,6 +35,16 @@ if TYPE_CHECKING:
     from .clock import Clock
 
 __all__ = ["LeaseHolder", "LeaseManager", "StaticLeaseManager", "make_lease_holder"]
+
+# Lease outages only; ID generation never logs.
+_logger = logging.getLogger("snowflakekit")
+_logger.addHandler(logging.NullHandler())
+
+# A log record collected under the manager's lock: (level, message, args).
+_Record = tuple[int, str, tuple[object, ...]]
+
+# What has been logged about the current outage.
+_HEALTHY, _WARNED, _STOPPED = 0, 1, 2
 
 
 class LeaseHolder(Protocol):
@@ -275,6 +286,11 @@ class LeaseManager:
     call after it tries again. So an outage costs the backend one request per
     backoff, not one per ID request.
 
+    Logging: the ``snowflakekit`` logger gets a WARNING when a renewal fails
+    while the lease is still usable, an ERROR when IDs have stopped and an
+    INFO once a usable lease is back, each at most once per outage. Records
+    are emitted outside the manager's lock.
+
     Suspect floors: a newly acquired lease whose ``last_timestamp_ms`` is more
     than ``max_floor_ahead_ms`` (plus the ``logical`` lead and one time unit)
     ahead of ``clock.now_ms()`` is not installed, since its floor would stop
@@ -355,6 +371,8 @@ class LeaseManager:
         self._renew_retry_at = 0.0
         # The acquire error that started the backoff while no lease is held.
         self._acquire_error: BaseException | None = None
+        # What has been logged for the current outage (guarded by self._lock).
+        self._outage = _HEALTHY
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -558,6 +576,59 @@ class LeaseManager:
                 f"on_renew_failure raised {exc!r}", RuntimeWarning, stacklevel=2
             )
 
+    def _note_failing(
+        self, records: list[_Record], lease: Lease, error: BaseException
+    ) -> None:
+        """Note a failed renewal of a still usable lease (lock held)."""
+        if self._outage != _HEALTHY or self._closed or self._abandoned:
+            return
+        self._outage = _WARNED
+        records.append(
+            (
+                logging.WARNING,
+                "lease renewal failed (node %s, worker %s): %s: %s; IDs continue "
+                "until the lease is fenced, retrying",
+                (lease.node_id, lease.worker_id, type(error).__name__, error),
+            )
+        )
+
+    def _note_stopped(
+        self, records: list[_Record], lease: Lease, error: BaseException
+    ) -> None:
+        """Note that IDs have stopped (lock held)."""
+        if self._outage == _STOPPED or self._closed or self._abandoned:
+            return
+        self._outage = _STOPPED
+        records.append(
+            (
+                logging.ERROR,
+                "IDs stopped, no usable lease (node %s, worker %s): %s: %s",
+                (lease.node_id, lease.worker_id, type(error).__name__, error),
+            )
+        )
+
+    def _note_recovered(self, records: list[_Record], lease: Lease) -> None:
+        """Note that a usable lease is installed again (lock held)."""
+        if self._outage == _HEALTHY or self._closed or self._abandoned:
+            return
+        self._outage = _HEALTHY
+        records.append(
+            (
+                logging.INFO,
+                "lease recovered (node %s, worker %s)",
+                (lease.node_id, lease.worker_id),
+            )
+        )
+
+    def _emit(self, records: list[_Record]) -> None:
+        """Log the collected records (caller holds no lock).
+
+        A raising log handler must not break ensure() or the heartbeat.
+        """
+        for level, message, args in records:
+            with contextlib.suppress(Exception):
+                _logger.log(level, message, *args)
+
     def _heartbeat_wait(self, ok: bool) -> float:
         """Seconds until the next heartbeat step; retry sooner after a failure."""
         return self._interval if ok else self._interval / 4
@@ -595,6 +666,7 @@ class LeaseManager:
         self._check_fork()
         failure: BaseException | None = None
         skipped: list[tuple[Lease, int]] = []
+        records: list[_Record] = []
         try:
             with self._lock:
                 self._check_open()
@@ -612,18 +684,20 @@ class LeaseManager:
                         self._renew_failures += 1
                         failure = exc
                         self._cur = None
+                        self._note_stopped(records, cur.lease, exc)
                         self._release_lost(cur.lease)
                     except Exception as exc:
                         self._renew_failures += 1
                         failure = exc
                         self._back_off()
+                        self._note_stopped(records, cur.lease, exc)
                         raise LeaseExpiredError(
                             "worker-ID lease is fenced and its renewal failed; "
                             "no IDs until the backend answers"
                         ) from exc
                     else:
                         self._install(renewed, before, new=False)
-                        return self._checked()
+                        return self._checked(records)
                 elif self._backing_off():
                     raise self._backoff_error()
                 try:
@@ -637,8 +711,9 @@ class LeaseManager:
                     raise self._closed_after_acquire(acquired)
                 self._install(acquired, before, new=True)
                 self._start_thread()
-                return self._checked()
+                return self._checked(records)
         finally:
+            self._emit(records)
             if failure is not None:
                 self._report_failure(failure)
             if skipped:
@@ -669,7 +744,7 @@ class LeaseManager:
         finally:
             self._release_all(held)
 
-    def _checked(self) -> Lease:
+    def _checked(self, records: list[_Record]) -> Lease:
         """Return the installed lease, or raise if it is already fenced.
 
         A lease that arrives fenced starts the backoff, so a slow backend
@@ -678,10 +753,14 @@ class LeaseManager:
         lease = self.peek()
         if lease is None:
             self._back_off()
-            raise LeaseExpiredError(
+            error = LeaseExpiredError(
                 "worker-ID lease arrived inside its fence window (backend too "
                 "slow for ttl_s, or ttl_s / 5 shorter than one time unit)"
             )
+            if self._cur is not None:
+                self._note_stopped(records, self._cur.lease, error)
+            raise error
+        self._note_recovered(records, lease)
         return lease
 
     def _start_thread(self) -> None:
@@ -719,6 +798,7 @@ class LeaseManager:
         provider = self._provider
         self._check_fork()
         failure: BaseException | None = None
+        records: list[_Record] = []
         with self._lock:
             cur = self._cur
             if self._closed or cur is None or cur.renew_every is None:
@@ -732,16 +812,29 @@ class LeaseManager:
                 self._renew_failures += 1
                 self._cur = None
                 failure = exc
+                self._note_stopped(records, cur.lease, exc)
                 self._release_lost(cur.lease)
             except Exception as exc:
                 self._renew_failures += 1
                 failure = exc
+                if self.peek() is None:
+                    self._note_stopped(records, cur.lease, exc)
+                else:
+                    self._note_failing(records, cur.lease, exc)
             else:
                 if self._abandoned:
                     # close() gave up waiting for this renewal and released.
                     self._release_lost(renewed)
                 else:
                     self._install(renewed, before, new=False)
+                    if self.peek() is not None:
+                        self._note_recovered(records, renewed)
+                    else:
+                        error = LeaseExpiredError(
+                            "renewed worker-ID lease arrived inside its fence window"
+                        )
+                        self._note_stopped(records, renewed, error)
+        self._emit(records)
         if failure is not None:
             self._report_failure(failure)
             return False
@@ -809,6 +902,7 @@ class LeaseManager:
         self._cur = None
         self._renew_retry_at = 0.0
         self._acquire_error = None
+        self._outage = _HEALTHY
 
     # -- async wrappers ------------------------------------------------------
     #
