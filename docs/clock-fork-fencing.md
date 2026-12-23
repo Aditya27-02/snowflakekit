@@ -55,6 +55,27 @@ gen.close()
 
 Provider-specific fences add to the time fence. The ZooKeeper provider fences the moment its connection is suspended or its session is lost, because the server may have negotiated a shorter session than the local deadline assumes.
 
+## Logging
+
+The lease manager logs to the stdlib logger `snowflakekit`. It stays silent while leases are healthy, and generating IDs never logs. There are three events, each at most once per outage:
+
+| Level | Event |
+| --- | --- |
+| `WARNING` | A renewal failed but the lease is still usable. IDs continue until the fence, and renewal is retried. |
+| `ERROR` | IDs have stopped: the lease was lost, it is fenced and cannot be renewed, or it arrived already fenced. |
+| `INFO` | A usable lease is back after one of the above. |
+
+The library adds only a `NullHandler`, so your application's logging setup decides where the records go. To see the recovery line too, set the level to `INFO`:
+
+```python
+import logging
+
+logging.basicConfig(format="%(levelname)s %(name)s: %(message)s")
+logging.getLogger("snowflakekit").setLevel(logging.INFO)
+```
+
+A failed first acquire is not logged, because the call raises the error to you.
+
 ## Handover and the last timestamp
 
 When a holder renews or releases a slot, it stores the largest timestamp it ever issued under that slot. The next holder of the slot receives it in `Lease.last_timestamp_ms` and starts no earlier than the next time unit after it. So even if the new holder's clock is behind the old one's, the new IDs sort after the old ones and never repeat a time unit with the same worker ID. A stored timestamp more than 10 s ahead of the local clock (plus the `logical` lead and one time unit) is treated as suspect: the lease manager skips that slot and takes another one, with a `RuntimeWarning`, up to three times. It never issues IDs below a stored floor.

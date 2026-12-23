@@ -9,6 +9,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 ### Added
 
 - `SnowflakeConfig.min_id_at()`, `max_id_at()` and `id_range()` for inclusive time queries.
+- Lease outages are logged to the `snowflakekit` logger: renewal failing, IDs stopped, and recovery.
 - A command-line guide for generating, inspecting, and encoding IDs, with JSON examples.
 - A guide to storing Snowflake IDs in databases: column types, reading the timestamp in SQL, and indexes.
 - A guide to sharding by ID: shard number in the node bits, routing a read from the ID, logical shards mapped to databases, and time-range queries per shard.

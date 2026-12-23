@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 import threading
 import time
 import warnings
@@ -12,7 +13,7 @@ from unittest import mock
 
 import pytest
 
-from snowflakekit import SnowflakeConfig
+from snowflakekit import SnowflakeConfig, SnowflakeGenerator
 from snowflakekit.errors import (
     LeaseExpiredError,
     LeaseLostError,
@@ -1672,3 +1673,324 @@ def test_generator_passes_suspect_floor_options(
         SnowflakeGenerator(
             config, worker_ids=registry.provider(ttl_s=TTL), max_floor_skips=-1
         )
+
+
+# -- logging ----------------------------------------------------------------------
+
+
+def _levels(caplog: pytest.LogCaptureFixture) -> list[int]:
+    return [r.levelno for r in caplog.records if r.name == "snowflakekit"]
+
+
+def _logged(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+) -> tuple[LeaseManager, CountingProvider]:
+    caplog.set_level(logging.DEBUG, logger="snowflakekit")
+    provider = CountingProvider(registry.provider(ttl_s=TTL), fake_clock)
+    return _manager(provider, config, fake_clock), provider
+
+
+def test_logger_has_a_null_handler() -> None:
+    handlers = logging.getLogger("snowflakekit").handlers
+    assert any(isinstance(h, logging.NullHandler) for h in handlers)
+
+
+def test_healthy_lifecycle_logs_nothing(
+    registry: MemoryRegistry,
+    fake_clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="snowflakekit")
+    provider = CountingProvider(registry.provider(ttl_s=TTL), fake_clock)
+    gen = SnowflakeGenerator(worker_ids=provider, clock=fake_clock)
+    manager = gen._holder
+    assert isinstance(manager, LeaseManager)
+    gen.next_id()
+    for _ in range(3):
+        fake_clock.advance(10_000)
+        manager.tick()
+        for _ in range(100):
+            gen.next_id()
+        gen.next_ids(1000)
+    gen.close()
+    assert provider.renews >= 3
+    assert _levels(caplog) == []
+
+
+def test_outage_logs_one_warning_one_error_one_info(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    m, provider = _logged(registry, config, fake_clock, caplog)
+    lease = m.ensure()
+    for outage in (1, 2):
+        caplog.clear()
+        provider.renew_error = ProviderError("backend down")
+        fake_clock.advance(10_000)
+        m.tick()
+        fake_clock.advance(5_000)
+        m.tick()
+        assert _levels(caplog) == [logging.WARNING], outage
+        fake_clock.advance(10_000)  # 25 s: fenced
+        m.tick()
+        m.tick()
+        with pytest.raises(LeaseExpiredError):
+            m.ensure()
+        with pytest.raises(LeaseExpiredError):
+            m.ensure()  # backing off
+        assert _levels(caplog) == [logging.WARNING, logging.ERROR], outage
+        provider.renew_error = None
+        m.tick()
+        m.tick()
+        expected = [logging.WARNING, logging.ERROR, logging.INFO]
+        assert _levels(caplog) == expected, outage
+        warning, error, info = [r.getMessage() for r in caplog.records]
+        for message in (warning, error):
+            assert f"node {lease.node_id}" in message
+            assert f"worker {lease.worker_id}" in message
+            assert "ProviderError: backend down" in message
+        assert "until the lease is fenced" in warning and "retrying" in warning
+        assert f"worker {lease.worker_id}" in info
+        for record in caplog.records:
+            assert repr(lease.token) not in record.getMessage()
+            assert lease.token not in record.args  # type: ignore[operator]
+    m.close()
+
+
+def test_lost_lease_in_tick_logs_error_then_info(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    m, provider = _logged(registry, config, fake_clock, caplog)
+    m.ensure()
+    provider.renew_error = LeaseLostError("taken over")
+    fake_clock.advance(10_000)
+    m.tick()
+    m.tick()
+    assert _levels(caplog) == [logging.ERROR]
+    assert "LeaseLostError: taken over" in caplog.records[0].getMessage()
+    m.ensure()
+    assert _levels(caplog) == [logging.ERROR, logging.INFO]
+    m.close()
+
+
+def test_lost_lease_in_ensure_logs_error_then_info(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    m, provider = _logged(registry, config, fake_clock, caplog)
+    m.ensure()
+    provider.renew_error = LeaseLostError("taken over")
+    fake_clock.advance(25_000)
+    m.ensure()
+    assert _levels(caplog) == [logging.ERROR, logging.INFO]
+    m.close()
+
+
+def test_failed_reacquire_adds_no_second_error(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    m, provider = _logged(registry, config, fake_clock, caplog)
+    m.ensure()
+    provider.renew_error = LeaseLostError("taken over")
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "acquire", mock.Mock(side_effect=ProviderError("no")))
+        fake_clock.advance(25_000)
+        with pytest.raises(ProviderError):
+            m.ensure()
+        fake_clock.advance(BACKOFF_MS)
+        with pytest.raises(ProviderError):
+            m.ensure()
+    assert _levels(caplog) == [logging.ERROR]
+    fake_clock.advance(BACKOFF_MS)
+    m.ensure()
+    assert _levels(caplog) == [logging.ERROR, logging.INFO]
+    m.close()
+
+
+def test_failed_first_acquire_logs_nothing(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    m, provider = _logged(registry, config, fake_clock, caplog)
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "acquire", mock.Mock(side_effect=ProviderError("no")))
+        with pytest.raises(ProviderError):
+            m.ensure()
+    fake_clock.advance(BACKOFF_MS)
+    m.ensure()
+    assert _levels(caplog) == []
+    m.close()
+
+
+@pytest.mark.parametrize("path", ["tick", "ensure", "acquire"])
+def test_lease_arriving_fenced_logs_error_then_info(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    path: str,
+) -> None:
+    m, provider = _logged(registry, config, fake_clock, caplog)
+    if path == "acquire":
+        provider.acquire_latency_s = 25.0
+        with pytest.raises(LeaseExpiredError):
+            m.ensure()
+    else:
+        m.ensure()
+        provider.renew_latency_s = 25.0
+        if path == "tick":
+            fake_clock.advance(10_000)
+            m.tick()
+        else:
+            fake_clock.advance(25_000)
+            with pytest.raises(LeaseExpiredError):
+                m.ensure()
+    assert _levels(caplog) == [logging.ERROR]
+    provider.renew_latency_s = 0.0
+    fake_clock.advance(BACKOFF_MS)
+    m.ensure()
+    assert _levels(caplog) == [logging.ERROR, logging.INFO]
+    m.close()
+
+
+def test_close_during_a_failing_renewal_logs_nothing(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lease_mod, "_CLOSE_TIMEOUT_MIN_S", 0.05)
+    m, provider = _logged(registry, config, fake_clock, caplog)
+    m.ensure()
+
+    def renew(lease: Lease, last_timestamp_ms: int) -> Lease:
+        m._closed = True  # what close() from another thread does first
+        raise ProviderError("backend down")
+
+    monkeypatch.setattr(provider, "renew", renew)
+    fake_clock.advance(10_000)
+    m.tick()
+    assert _levels(caplog) == []
+    m.close()
+    assert _levels(caplog) == []
+
+
+class _Handler(logging.Handler):
+    def __init__(self, on_record: Callable[[], None]) -> None:
+        super().__init__()
+        self.on_record = on_record
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.on_record()
+
+
+@pytest.fixture
+def add_handler(caplog: pytest.LogCaptureFixture):  # type: ignore[no-untyped-def]
+    logger = logging.getLogger("snowflakekit")
+    caplog.set_level(logging.DEBUG, logger="snowflakekit")
+    added: list[logging.Handler] = []
+
+    def add(on_record: Callable[[], None]) -> None:
+        added.append(_Handler(on_record))
+        logger.addHandler(added[-1])
+
+    yield add
+    for handler in added:
+        logger.removeHandler(handler)
+
+
+def test_records_are_emitted_without_the_lock(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    add_handler: Callable[[Callable[[], None]], None],
+) -> None:
+    provider = CountingProvider(registry.provider(ttl_s=TTL), fake_clock)
+    m = _manager(provider, config, fake_clock)
+    locked: list[bool] = []
+    add_handler(lambda: locked.append(m._lock.locked()))
+    m.ensure()
+    provider.renew_error = ProviderError("down")
+    fake_clock.advance(10_000)
+    m.tick()  # WARNING
+    fake_clock.advance(15_000)
+    with pytest.raises(LeaseExpiredError):
+        m.ensure()  # ERROR
+    provider.renew_error = None
+    fake_clock.advance(BACKOFF_MS)
+    m.ensure()  # INFO
+    provider.renew_error = LeaseLostError("lost")
+    fake_clock.advance(25_000)
+    m.ensure()  # ERROR, INFO
+    assert locked == [False] * 5
+    m.close()
+
+
+def test_raising_log_handler_breaks_nothing(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    add_handler: Callable[[Callable[[], None]], None],
+) -> None:
+    provider = CountingProvider(registry.provider(ttl_s=TTL), fake_clock)
+    failures: list[BaseException] = []
+    m = _manager(provider, config, fake_clock, on_renew_failure=failures.append)
+    calls: list[int] = []
+
+    def boom() -> None:
+        calls.append(1)
+        raise ValueError("broken handler")
+
+    add_handler(boom)
+    m.ensure()
+    provider.renew_error = ProviderError("down")
+    fake_clock.advance(10_000)
+    assert m._tick() is False
+    assert len(failures) == 1
+    provider.renew_error = LeaseLostError("lost")
+    fake_clock.advance(15_000)
+    assert m.ensure() is m.peek()
+    assert len(failures) == 2
+    assert len(calls) == 3  # WARNING, ERROR, INFO
+    m.close()
+
+
+def test_fork_resets_the_outage_state(
+    registry: MemoryRegistry,
+    config: SnowflakeConfig,
+    fake_clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    m, provider = _logged(registry, config, fake_clock, caplog)
+    m.ensure()
+    provider.renew_error = ProviderError("down")
+    fake_clock.advance(10_000)
+    m.tick()
+    m.after_fork_in_child()
+    caplog.clear()
+    provider.renew_error = None
+    m.ensure()
+    assert _levels(caplog) == []
+    provider.renew_error = ProviderError("down")
+    fake_clock.advance(10_000)
+    m.tick()
+    assert _levels(caplog) == [logging.WARNING]
+    m.close()
