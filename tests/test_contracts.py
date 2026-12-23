@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import importlib
 import sys
+import tomllib
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -64,7 +66,9 @@ def test_all_error_names_exported() -> None:
 
 
 def test_version_is_set() -> None:
-    assert snowflakekit.__version__.startswith("1.0.0")
+    pyproject = Path(__file__).parents[1] / "pyproject.toml"
+    project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
+    assert snowflakekit.__version__ == project["version"]
 
 
 def test_lazy_settings_not_in_all() -> None:

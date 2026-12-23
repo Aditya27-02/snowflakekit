@@ -6,6 +6,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-23
+
 ### Added
 
 - `SnowflakeConfig.min_id_at()`, `max_id_at()` and `id_range()` for inclusive time queries.

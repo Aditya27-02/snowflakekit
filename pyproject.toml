@@ -1,6 +1,6 @@
 [project]
 name = "snowflakekit"
-version = "1.0.0"
+version = "1.1.0"
 description = "Snowflake ID generator for Python: sync and async, configurable layouts, worker-ID leases."
 readme = "README.md"
 requires-python = ">=3.11"
