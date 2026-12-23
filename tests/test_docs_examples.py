@@ -37,6 +37,7 @@ OPTIONAL_MODULES = frozenset(
         "pydantic_settings",
         "pymysql",
         "redis",
+        "rest_framework",
         "sqlalchemy",
         "tortoise",
     }

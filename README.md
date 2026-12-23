@@ -164,6 +164,7 @@ pip install 'snowflakekit[redis]'
 | `settings` | `SnowflakeSettings` for pydantic-settings, reading `SNOWFLAKEKIT_*` variables |
 | `pydantic` | `SnowflakeIDStr`, an ID type that serialises to a JSON string |
 | `sqlalchemy` | `snowflake_column()` and `snowflake_mapped_column()` |
+| `drf` | [`SnowflakeIDField`](docs/integrations.md#django-rest-framework) for decimal string IDs in JSON |
 | `django` | `SnowflakeField` |
 | `tortoise` | `SnowflakeField` for Tortoise ORM |
 | `redis`, `postgres`, `asyncpg`, `mysql`, `zookeeper`, `etcd` | The matching worker-ID provider |

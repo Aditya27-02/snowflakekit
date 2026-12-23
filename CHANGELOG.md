@@ -6,6 +6,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Django REST Framework `SnowflakeIDField` (extra `drf`) writes IDs as decimal strings and validates incoming IDs against the configured layout.
+
 ## [1.1.0] - 2026-12-23
 
 ### Added

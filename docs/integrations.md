@@ -12,6 +12,7 @@ The core package depends on nothing. Each integration lives behind an extra and 
 | pydantic type for JSON-safe IDs | `snowflakekit[pydantic]` | `snowflakekit.integrations.pydantic` |
 | pydantic-settings configuration | `snowflakekit[settings]` | `snowflakekit.settings` |
 | SQLAlchemy columns | `snowflakekit[sqlalchemy]` | `snowflakekit.integrations.sqlalchemy` |
+| Django REST Framework | `snowflakekit[drf]` | `snowflakekit.integrations.drf` |
 | Django model field | `snowflakekit[django]` | `snowflakekit.integrations.django` |
 | Tortoise ORM field | `snowflakekit[tortoise]` | `snowflakekit.integrations.tortoise` |
 | Default generator registry | none | `snowflakekit` (`set_default_generator`, `new_id`) |
@@ -240,6 +241,34 @@ with SnowflakeGenerator(worker_ids=3) as gen:
 If you register nothing, the registry builds a fallback from `SnowflakeConfig.from_env()` on the first insert. **Every process needs a distinct worker ID, and the default is 0.** With no worker or node ID in the environment, every gunicorn or uvicorn worker issues IDs as worker 0, so IDs collide, and the first insert emits an `InsecureWorkerIdWarning`. Register a generator with a lease provider, or set `SNOWFLAKEKIT_WORKER_ID` to a different value in each process.
 
 The generator may use an async provider. Django calls the field synchronously, and `next_id()` handles that.
+
+## Django REST Framework
+
+Install `snowflakekit[drf]`. A JavaScript client can round the JSON number
+`9007199254740993` to `9007199254740992`. Use `SnowflakeIDField` to send the
+digits as a string and get an integer back in `validated_data`.
+
+```python
+from django.conf import settings
+settings.configure(USE_I18N=False)
+
+from rest_framework import serializers
+from snowflakekit.integrations.drf import SnowflakeIDField
+
+class OrderSerializer(serializers.Serializer):
+    id = SnowflakeIDField()
+
+payload = OrderSerializer({"id": 9007199254740993}).data
+assert payload["id"] == "9007199254740993"
+order = OrderSerializer(data=payload)
+order.is_valid(raise_exception=True)
+assert order.validated_data["id"] == 9007199254740993
+```
+
+The default layout uses 63 bits. Pass `SnowflakeIDField(config=your_config)`
+for a different layout. Input can be a non-negative integer or an ASCII digit
+string no longer than the layout's largest ID. Floats, booleans, signs and
+out-of-range values fail validation.
 
 ## Tortoise ORM
 

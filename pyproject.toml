@@ -37,8 +37,9 @@ zookeeper = ["kazoo>=2.11"]
 etcd = ["etcd3gw>=2"]
 sqlalchemy = ["sqlalchemy>=2.0"]
 django = ["django>=5.2"]
+drf = ["djangorestframework>=3.15"]
 tortoise = ["tortoise-orm>=1.0"]
-all = ["snowflakekit[settings,pydantic,redis,postgres,asyncpg,mysql,zookeeper,etcd,sqlalchemy,django,tortoise]"]
+all = ["snowflakekit[settings,pydantic,redis,postgres,asyncpg,mysql,zookeeper,etcd,sqlalchemy,django,drf,tortoise]"]
 
 [project.scripts]
 snowflakekit = "snowflakekit.cli:main"
@@ -107,7 +108,7 @@ strict = true
 files = ["snowflakekit", "examples"]
 
 [[tool.mypy.overrides]]
-module = ["kazoo.*", "etcd3gw.*", "pymysql.*", "asyncpg.*", "django.*", "tortoise.*"]
+module = ["kazoo.*", "etcd3gw.*", "pymysql.*", "asyncpg.*", "django.*", "rest_framework.*", "tortoise.*"]
 ignore_missing_imports = true
 
 [tool.coverage.run]
