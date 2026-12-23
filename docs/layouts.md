@@ -117,7 +117,11 @@ info = snowflakekit.parse(v1_id, preset="sonyflake", epoch_ms=presets.SONYFLAKE_
 assert (info.timestamp_ms, info.sequence, info.node_id) == (1700000000000, 3, 7)
 ```
 
-Preset names are in `presets.PRESETS`. `get_preset` is case-insensitive and raises
+In addition to the names in `presets.PRESETS`, `presets.get_preset("default")` returns
+`SnowflakeConfig()`. Use `parse(value, preset="default")` for IDs with this layout.
+Both accept `epoch_ms` if you used a custom epoch.
+
+`get_preset` is case-insensitive and raises
 `ConfigError` for an unknown name.
 
 ## Custom layouts

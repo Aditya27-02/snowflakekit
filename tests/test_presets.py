@@ -201,6 +201,10 @@ def test_classmethods_match_presets() -> None:
     assert SnowflakeConfig.discord(node_id=2) == PRESETS["discord"](node_id=2)
 
 
+def test_default_preset() -> None:
+    assert get_preset(" Default ", epoch_ms=0) == SnowflakeConfig(epoch_ms=0)
+
+
 def test_get_preset() -> None:
     assert get_preset(" Discord ") == PRESETS["discord"]()
     assert get_preset("js_safe", worker_id=2).worker_id == 2
@@ -208,6 +212,7 @@ def test_get_preset() -> None:
         get_preset("nope")
     assert exc.value.field == "preset"
     assert "twitter" in str(exc.value)
+    assert "default" in str(exc.value)
 
 
 def test_presets_cover_all_names() -> None:

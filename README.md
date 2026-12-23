@@ -60,6 +60,9 @@ Use a Snowflake ID when you need an 8-byte integer: a `BIGINT` primary key, a sm
 
 ## Presets
 
+For IDs generated with `SnowflakeConfig()`, use `parse(value, preset="default")`
+to decode them, just like `snowflakekit inspect ID --preset default`.
+
 ```python
 from snowflakekit import SnowflakeGenerator, presets
 

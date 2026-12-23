@@ -23,6 +23,14 @@ def test_parse_requires_exactly_one_source() -> None:
         parse(5, preset="twitter", config=CFG)
 
 
+def test_parse_default_preset() -> None:
+    cfg = SnowflakeConfig()
+    value = compose(
+        cfg, timestamp_ms=cfg.epoch_ms + 123, node_id=3, worker_id=4, sequence=5
+    )
+    assert parse(value, preset="default") == parse(value, config=cfg)
+
+
 def test_parse_str_and_int_agree() -> None:
     value = compose(CFG, timestamp_ms=1_005_000, node_id=3, worker_id=4, sequence=5)
     assert parse(str(value), config=CFG) == parse(value, config=CFG)

@@ -15,6 +15,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - A guide to querying by time with the ID instead of a `created_at` column.
 - A Kubernetes deployment guide: Redis leases for a Deployment, `K8sOrdinalProvider` for a StatefulSet.
 
+### Fixed
+
+- `get_preset("default")` and `parse(value, preset="default")` now accept the same default layout as the CLI.
+
 ## [1.0.0] - 2026-12-17
 
 **Major release — breaking changes.** The license also changes from MIT to Apache-2.0; the 0.1.x releases remain MIT.
