@@ -9,6 +9,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Django REST Framework `SnowflakeIDField` (extra `drf`) writes IDs as decimal strings and validates incoming IDs against the configured layout.
+- A guide to partitioning PostgreSQL tables by Snowflake ID and retiring old partitions.
 
 ## [1.1.0] - 2026-12-23
 
