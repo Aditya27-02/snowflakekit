@@ -304,6 +304,7 @@ The layout options (`--preset`, `--epoch-ms`, `--time-bits`, ...) are shared by 
 - [Encodings](docs/encodings.md)
 - [Storing IDs in databases](docs/storing-ids.md)
 - [Querying by time with the ID](docs/querying-by-time.md)
+- [Partitioning tables by Snowflake ID](docs/partitioning.md)
 - [Choosing an ID: Snowflake, UUIDv7, ULID](docs/choosing-an-id.md)
 - [Worker IDs and providers](docs/worker-ids.md)
 - [Sharding by ID](docs/sharding.md)

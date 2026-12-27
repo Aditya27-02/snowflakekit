@@ -23,6 +23,7 @@ print(gen.next_id())  # e.g. 310931223683792896
 | [Layouts and presets](layouts.md) | pick a bit layout, see how long it lasts, or define your own |
 | [Storing IDs in databases](storing-ids.md) | pick a column type, read the timestamp in SQL, and index IDs |
 | [Querying by time with the ID](querying-by-time.md) | filter, sort and paginate on the ID instead of a `created_at` index |
+| [Partitioning tables by Snowflake ID](partitioning.md) | create monthly PostgreSQL partitions and retire old ones |
 | [Deploying on Kubernetes](kubernetes.md) | run several replicas with Redis leases, or a StatefulSet with ordinals |
 | [Encodings](encodings.md) | turn IDs into short strings (base62, base58, base36, base32, hex) and back |
 | [Choosing an ID](choosing-an-id.md) | decide between Snowflake, UUIDv7 and ULID |

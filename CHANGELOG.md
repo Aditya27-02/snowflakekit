@@ -6,6 +6,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- A guide to partitioning PostgreSQL tables by Snowflake ID and retiring old partitions.
+
 ## [1.1.0] - 2026-12-23
 
 ### Added
